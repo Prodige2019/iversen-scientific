@@ -1,0 +1,37 @@
+name: iversen_mobile
+description: "A new Flutter project."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+  webview_flutter: ^4.14.1
+  image_picker: ^1.1.2
+  # Versions choisies pour AGP 9 / Kotlin 2.3 / Flutter >= 3.47 (celles de la CI) :
+  #  - image_cropper >= 13 : plus besoin de android.newDsl=false sous AGP 9
+  #  - google_mlkit_text_recognition >= 0.17 : Kotlin intégré d'AGP (1.x = actuelle)
+  image_cropper: ^13.0.0
+  google_mlkit_text_recognition: ^1.0.0
+  webview_flutter_android: ^4.12.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+  flutter_lints: ^6.0.0
+  flutter_launcher_icons: ^0.14.4
+
+flutter:
+  uses-material-design: true
+
+flutter_launcher_icons:
+  android: true
+  image_path: "assets/icon/icon.png"
+  min_sdk_android: 24
