@@ -1,0 +1,180 @@
+name: Build all targets
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  # Garde-fou : les tests du moteur tournent EN PREMIER (≈ 2 min). Une erreur de calcul ou de syntaxe
+  # Python 3.11 (version embarquée dans l'APK) est détectée ici, avant de lancer les longs builds.
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Installer Tesseract (tests de lecture d'image)
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
+      - name: Tests du moteur
+        working-directory: iversen_engine
+        run: |
+          pip install -r requirements.txt
+          python -m pytest -q -p no:cacheprovider
+
+  windows-exe:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Injecter le numero de version courant
+        shell: bash
+        working-directory: iversen_engine/frontend
+        run: sed -i.bak "s/const CURRENT_VERSION = \"[0-9.]*\";/const CURRENT_VERSION = \"1.0.${{ github.run_number }}\";/" index.html && rm -f index.html.bak
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Compiler l'application (PyInstaller)
+        working-directory: iversen_engine
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+          pyinstaller --onedir --windowed --name IversenScientific --icon icon.ico --add-data "frontend;frontend" run_desktop.py
+
+      - name: Installer Inno Setup
+        run: choco install innosetup -y
+
+      - name: Construire l'installateur
+        working-directory: iversen_engine
+        run: |
+          mkdir installer_output
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+
+      # On envoie le .exe tel quel : GitHub le zippe déjà lui-même au téléchargement depuis l'onglet Actions.
+      # (Avant : zip dans un zip, de même nom -> « le fichier existe déjà » à l'extraction.)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IversenScientific-windows-installer
+          path: iversen_engine/installer_output/IversenScientific-Setup.exe
+          retention-days: 1
+
+  macos-dmg:
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Injecter le numero de version courant
+        shell: bash
+        working-directory: iversen_engine/frontend
+        run: sed -i.bak "s/const CURRENT_VERSION = \"[0-9.]*\";/const CURRENT_VERSION = \"1.0.${{ github.run_number }}\";/" index.html && rm -f index.html.bak
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Compiler l'app macOS
+        working-directory: iversen_engine
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+          pyinstaller --onedir --windowed --name IversenScientific --icon icon.ico --add-data "frontend:frontend" run_desktop.py
+
+      - name: Zipper l'application
+        working-directory: iversen_engine/dist
+        run: zip -r IversenScientific-macOS.zip IversenScientific
+
+      # Nom interne différent du nom de l'artefact : plus de collision à l'extraction.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IversenScientific-macos
+          path: iversen_engine/dist/IversenScientific-macOS.zip
+          compression-level: 0
+          retention-days: 1
+
+  android-apk:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Injecter le numero de version courant
+        shell: bash
+        working-directory: iversen_engine/frontend
+        run: sed -i.bak "s/const CURRENT_VERSION = \"[0-9.]*\";/const CURRENT_VERSION = \"1.0.${{ github.run_number }}\";/" index.html && rm -f index.html.bak
+
+      - name: Synchroniser le moteur Python avec iversen_engine (source unique de verite)
+        shell: bash
+        run: |
+          rsync -a --delete \
+            --exclude 'android_entry.py' \
+            --exclude '__pycache__' \
+            --exclude 'icon.ico' \
+            --exclude 'installer.iss' \
+            iversen_engine/ iversen_mobile/android/app/src/main/python/
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+
+      - name: Analyser le code Dart (erreurs détectées en 1 minute, avant le long build)
+        working-directory: iversen_mobile
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Compiler l'APK
+        working-directory: iversen_mobile
+        env:
+          CHAQUOPY_BUILD_PYTHON: python3.11
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: Nommer l'APK
+        run: cp iversen_mobile/build/app/outputs/flutter-apk/app-release.apk IversenScientific.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IversenScientific-android-apk
+          path: IversenScientific.apk
+          compression-level: 0
+          retention-days: 1
+
+  create-release:
+    needs: [windows-exe, macos-dmg, android-apk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded
+
+      - name: Créer la Release GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: "Iversen Scientific — build ${{ github.run_number }}"
+          files: |
+            downloaded/IversenScientific-windows-installer/IversenScientific-Setup.exe
+            downloaded/IversenScientific-macos/IversenScientific-macOS.zip
+            downloaded/IversenScientific-android-apk/IversenScientific.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
