@@ -1,5 +1,20 @@
 # Iversen Scientific — version « pro » : ce qui a changé, ce qui est vérifié, ce qui ne l'est pas
 
+> **ÉTAT AU MOMENT DU TRANSFERT** — voir `HANDOFF/HANDOFF_PROMPT.md` (historique complet, travail restant). Fait depuis les sections ci-dessous :
+> couche de compréhension d'énoncés rédigés (76/76 de la banque vérifiée), `expression_ops`, `points_basic`, import PDF/Word/texte/image,
+> découpage en exercices avec consigne héritée, correction par lot (`/api/import-document`, `/api/segment`, `/api/solve-batch`),
+> fonctions composées/mêlées (crochets, domaine sur l'expression écrite, points critiques numériques, 32 fonctions validées par un
+> évaluateur indépendant). **417 tests verts.** Reste : UI série d'exercices, patchs Android (`HANDOFF/ready_to_apply/`), redesign /unslop.
+
+
+## Session « détection + clé gratuite »
+
+- **Clé d'API gratuite** : le mode en ligne n'est plus limité à Anthropic. Clé Google Gemini (aistudio.google.com/apikey, sans carte), Groq (`gsk_`) ou compatible OpenAI ; le fournisseur est détecté depuis la clé (`/api/online-config`). Repli automatique entre modèles Gemini en cas de 404/429/503. Aucune clé n'est embarquée. Identifiants de modèles non vérifiés en direct (pas de réseau/clé dans l'environnement de test) : modèle configurable.
+- **Détection des exercices** : `quick_solve` essaie plusieurs routes (compréhension d'énoncé, intentions, ancien classifieur) ; couche `intents`, `smart_input` (LaTeX, `sin²x`, numérotation, « sur [a ; b] », « dans ℂ »), `domain_guard`, formes « … dérivée », « x∈ℝ, … », « f(x)=… ; calculer f′(x) ». Audit 95/95 (72/95 avant), banque 76/76.
+- **Physique en texte libre** (`pro_phys_text`) : ~30 lois (v=d/t, F=ma, Ec, Ep, W, P, Ohm, p=F/S, ρ, n=m/M…), conversion SI ; les problèmes à plusieurs étapes sont refusés (`NotRecognized`) plutôt que devinés.
+- **OCR** : fractions empilées (même imbriquées), racines dessinées (avec indice), exposants, corrections de symboles ; utilisé aussi par l'import d'image (`/api/import-document`).
+- **Non vérifié ici** : appels réels Gemini/Groq, build Android/CI, écriture manuscrite (nécessite l'assistant en ligne).
+
 ## 0. Corrections après le premier run de CI (log réel fourni par l'utilisateur)
 
 | Problème constaté | Cause | Correction |
@@ -7,6 +22,10 @@
 | `Your project's Gradle version (9.1.0) is lower than Flutter's minimum supported version of 9.3.1` | La CI installe Flutter **3.50.2** (stable), plus récent que le projet | Passage au trio **officiel du modèle Flutter 3.50.2** : **Gradle 9.5.0 · AGP 9.3.1 · Kotlin 2.4.20**. Contrôlé dans le code de Flutter : AGP 9.3 exige Gradle ≥ 9.5.0 ; Kotlin 2.4 ≥ 2.4.10 exigé ; Chaquopy 17.0 supporte AGP 7.3 – 9.4 ; Java 17 déjà utilisé |
 | « l'application ne se dézippe pas » (boîte « Destination folder already contains processed file ») | **Double zip** : le workflow zippait le fichier, puis GitHub le re-zippait ; le fichier intérieur portait le même nom que l'archive téléchargée | L'APK et le `.exe` sont envoyés **tels quels** ; l'archive macOS porte un nom différent (`IversenScientific-macOS.zip`). La Release GitHub contient directement `IversenScientific-Setup.exe`, `IversenScientific.apk` et le zip macOS |
 | Mémoire Gradle (`-Xmx3G`) | Valeur ancienne | `-Xmx4G` / métaspace 2 Go |
+| 2ᵉ run : `lintVitalAnalyzeRelease` … `NoSuchMethodError: List.removeLast()` (module `image_picker_android`) | Le lint d'AGP 9.3 exige **Java 21** (`removeLast()` date de Java 21) ; la CI utilisait Java 17 | CI en **JDK 21** + désactivation des tâches `lintVital*` dans `build.gradle.kts` (elles analysent le code des plugins tiers et ne font que signaler des avertissements : un bug de lint ne doit jamais bloquer l'APK) |
+| Python sur le téléphone : **pydantic 1.10.27 / FastAPI 0.125.0** (vu dans le log Chaquopy ; pydantic 2 n'existe pas pour Android) | Mon garde-fou anti-saisie géante utilisait `model_dump` (pydantic 2) : il aurait été **inactif sur le téléphone** | Compatible pydantic 1 **et** 2. Tests rejoués avec les versions exactes du log (Python 3.11, pydantic 1.10.27, FastAPI 0.125.0, Starlette 0.50.0, NumPy 1.26.2, Pillow 11.0, ReportLab 5.1.0, matplotlib 3.6.3) : **281 réussis**, exports PDF/Word, interface et 52 solveurs OK ; un test par mutation prouve que le correctif est nécessaire |
+
+Après correction : Gradle 9.5.0, AGP 9.3.1, Kotlin 2.4.20, NDK 28.2 et l'installation Python (Chaquopy, arm64-v8a et armeabi-v7a) **réussissent** sur la CI.
 
 Résolution des dépendances Flutter : **réussie** au premier run (`image_cropper 13.0.0`, `webview_flutter_android 4.13.0`…),
 ce qui valide le choix des versions de plugins.
@@ -123,3 +142,13 @@ corriger immédiatement.
 2. Mode en ligne : renseigner une clé (⚙).
 3. Faire relire les formulations pédagogiques par un enseignant : la rigueur mathématique est testée, pas le style.
 4. Relancer la vérification à tout moment : `cd iversen_engine && python -m pytest -q`
+
+## Séries d'exercices et imports
+- Couche de compréhension d'énoncés, solveurs de calcul littéral et de points, découpage en exercices, correction par lot.
+- Interface « série d'exercices » : photo, PDF, Word, texte, glisser-déposer ; relecture ligne à ligne ; export de toute la série. Elle remplace l'ancien flux photo « une ligne à la fois ».
+- Fonctions composées : domaine calculé sur l'expression telle qu'écrite.
+- Android : sélecteur de documents natif, attente du moteur portée à 150 s.
+
+## Nouveau design
+- Icônes Lucide embarquées (plus d'emojis), échelle d'espacement régulière, couleurs en jetons (clair et sombre).
+- Téléphone : barre d'onglets, menu « Modules », cibles tactiles de 44 px, aucun défilement horizontal.

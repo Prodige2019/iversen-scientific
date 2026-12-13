@@ -42,14 +42,15 @@ from engine import (
     analyze_integral, write_integral_correction,
 )
 from ocr import extract_text, clean_text, to_canonical_expression, OcrParseError, OcrUnavailableError, OCR_AVAILABLE
-from ocr.reader import extract_line_candidates
+from ocr.reader import extract_line_candidates, extract_document
 from export_engine import export_correction_to_pdf, export_correction_to_docx
 from plot_engine import plot_function_analysis_bytes, plot_function_analysis_data
 import history_store
 import settings_store
 from engine import router as pro_router
+from engine import intake, smart_input
 from engine import online as online_mod
-from engine.pro_common import GuardError, InputError, guard_dangerous, run_solver
+from engine.pro_common import GuardError, InputError, NotRecognized, guard_dangerous, run_solver
 
 _SUPERSCRIPTS = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
 
@@ -210,8 +211,10 @@ def _guard_inputs(args, kwargs) -> None:
             return
         if isinstance(o, str):
             guard_dangerous(o)
-        elif hasattr(o, "model_dump"):
+        elif hasattr(o, "model_dump"):      # pydantic v2 (bureau)
             walk(o.model_dump(), depth + 1)
+        elif hasattr(o, "dict"):            # pydantic v1 (Android : Chaquopy n'a pas de pydantic 2)
+            walk(o.dict(), depth + 1)
         elif isinstance(o, dict):
             for v in o.values():
                 walk(v, depth + 1)
@@ -886,8 +889,60 @@ async def ocr_page(image: UploadFile = File(...)):
         )
 
 
+def _task_ocr_document(image_bytes: bytes, suffix: str, solve: bool):
+    with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:
+        tmp.write(image_bytes)
+        tmp.flush()
+        try:
+            doc = extract_document(tmp.name)
+        except OcrUnavailableError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"Lecture de l'image impossible : {e}")
+    return doc
+
+
+@app.post("/api/photo-document")
+async def photo_document(image: UploadFile = File(...)):
+    """Photo d'une PAGE d'exercices -> texte multi-lignes éditable (OCR + corrections de confusions courantes).
+    L'élève relit puis lance /api/solve-set sur l'ensemble."""
+    content = await image.read()
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Image trop volumineuse (max 8 Mo).")
+    suffix = Path(image.filename or "upload.png").suffix or ".png"
+    try:
+        doc = run_isolated(_task_ocr_document, content, suffix, False, timeout=40)
+    except OcrUnavailableError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except concurrent.futures.TimeoutError:
+        raise HTTPException(status_code=422, detail="Cette image est trop longue à analyser dans le temps imparti.")
+    if not doc["text"].strip():
+        raise HTTPException(status_code=422, detail="Aucun texte lisible sur la photo. Rapprochez-vous, éclairez la page, ou saisissez l'énoncé.")
+    return doc
+
+
+@app.post("/api/photo-solve")
+async def photo_solve(image: UploadFile = File(...)):
+    """Photo -> OCR -> découpage en exercices -> correction de chaque question, en une seule requête."""
+    doc = await photo_document(image)
+    out = solve_statement(doc["text"])
+    out["ocr"] = doc
+    return out
+def _use_written_domain(analysis, function_str: str) -> None:
+    """Le tracé masque les points hors du domaine. L'ancien moteur calcule ce domaine sur l'expression SIMPLIFIÉE
+    (exp(ln(4x-1)) devient 4x-1, définie partout) : on le remplace par le domaine de l'expression telle qu'écrite."""
+    try:
+        from engine.pro_calculus import domain_full
+        analysis.domain, _ = domain_full(function_str, analysis.expr)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _task_plot_data_endpoint(req: CorrectionRequest):
     analysis = analyze(req.function_str)
+    _use_written_domain(analysis, req.function_str)
     return plot_function_analysis_data(analysis, req.function_str)
 
 
@@ -909,6 +964,7 @@ def plot_data_endpoint(req: CorrectionRequest):
 
 def _task_plot_endpoint(req: CorrectionRequest):
     analysis = analyze(req.function_str)
+    _use_written_domain(analysis, req.function_str)
     return plot_function_analysis_bytes(analysis, req.function_str)
 
 
@@ -1019,6 +1075,121 @@ def _solver_errors(fn, *args):
         )
 
 
+# ---------------------------------------------------------------------------
+# Série d'exercices : import (photo/PDF/Word/texte), découpage, correction par lot
+# ---------------------------------------------------------------------------
+
+class SegmentRequest(BaseModel):
+    text: str = ""
+    lines: list = []
+    ocr: bool = False
+
+
+class BatchRequest(BaseModel):
+    items: list
+
+
+MAX_BATCH_ITEMS = 25
+
+
+def _task_import(filename: str, data: bytes):
+    from engine.documents import extract_document
+    from engine.segment import segment_lines
+    ex = extract_document(filename, data)
+    seg = segment_lines(ex["lines"])
+    return {
+        "extraction": {"kind": ex["kind"], "pages": ex.get("pages"), "needs_ocr": ex.get("needs_ocr", False),
+                       "warnings": ex.get("warnings", []), "n_lines": len(ex["lines"])},
+        "segmentation": seg,
+        "text": "\n".join(ex["lines"]),
+    }
+
+
+@app.post("/api/import-document")
+async def import_document(file: UploadFile = File(...)):
+    """PDF, Word (.docx, équations comprises), texte ou image -> exercices détectés, prêts à être corrigés."""
+    data = await file.read()
+    try:
+        out = run_isolated(_task_import, file.filename or "document", data, timeout=60)
+    except InputError as e:
+        if str(e) == "OCR_UNAVAILABLE":
+            raise HTTPException(status_code=503, detail="La lecture d'image n'est pas disponible dans cette version : sur téléphone utilisez « Prendre une photo » ou « Galerie » ; sur ordinateur installez Tesseract.")
+        raise HTTPException(status_code=400, detail=str(e))
+    except concurrent.futures.TimeoutError:
+        raise HTTPException(status_code=422, detail="Ce document est trop long à analyser. Essayez page par page.")
+    if out["extraction"]["needs_ocr"]:
+        out["extraction"]["warnings"].append("Ce PDF ne contient pas de texte (document scanné) : prenez-le en photo avec le bouton « Prendre une photo ».")
+    return out
+
+
+def _task_segment(lines: list, ocr: bool = False):
+    from engine.segment import segment_lines
+    return segment_lines([str(l) for l in lines], ocr)
+
+
+@app.post("/api/segment")
+def segment_endpoint(req: SegmentRequest):
+    """Texte (ou lignes lues par l'OCR natif du téléphone) -> exercices et questions détectés."""
+    lines = req.lines or req.text.splitlines()
+    if not lines:
+        raise HTTPException(status_code=400, detail="Aucun texte à analyser.")
+    if len(lines) > 2000:
+        raise HTTPException(status_code=400, detail="Document trop long (2000 lignes maximum).")
+    try:
+        return run_isolated(_task_segment, lines, req.ocr)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except concurrent.futures.TimeoutError:
+        raise HTTPException(status_code=422, detail="Analyse trop longue.")
+
+
+def _task_batch_one(statement: str, solver_id: str, params: dict):
+    if solver_id:
+        return solver_id, run_solver(solver_id, params)
+    return pro_router.quick_solve(statement)
+
+
+def _solve_one(item: dict) -> dict:
+    from engine.segment import compose
+    iid = str(item.get("id", ""))
+    statement = compose(item.get("context", ""), item["text"]) if item.get("text") else str(item.get("statement", ""))
+    try:
+        sid, corr = run_isolated(_task_batch_one, statement, str(item.get("solver_id", "") or ""), item.get("params") or {})
+        out = correction_to_dict(corr)
+        label = "Équation chimique" if sid == "chemistry_balance" else pro_router.REGISTRY[sid].label if sid in pro_router.REGISTRY else sid
+        return {"id": iid, "status": "ok", "solver_id": sid, "label": label, "statement": statement, "correction": out}
+    except concurrent.futures.TimeoutError:
+        return {"id": iid, "status": "timeout", "statement": statement,
+                "message": "Calcul trop long pour le moteur local : simplifiez l'énoncé ou utilisez l'assistant en ligne."}
+    except NotRecognized as e:
+        return {"id": iid, "status": "unrecognized", "statement": statement, "message": str(e)}
+    except InputError as e:
+        return {"id": iid, "status": "error", "statement": statement, "message": str(e)}
+    except ValueError as e:
+        return {"id": iid, "status": "error", "statement": statement, "message": str(e)}
+    except Exception:  # noqa: BLE001 - un exercice en échec ne doit jamais interrompre la série
+        return {"id": iid, "status": "error", "statement": statement, "message": "Erreur inattendue sur cet exercice."}
+
+
+@app.post("/api/solve-batch")
+def solve_batch(req: BatchRequest):
+    """Corrige plusieurs exercices ; chaque exercice est isolé : un échec n'empêche jamais les autres."""
+    items = [i if isinstance(i, dict) else dict(i) for i in req.items]
+    if not items:
+        raise HTTPException(status_code=400, detail="Aucun exercice à corriger.")
+    if len(items) > MAX_BATCH_ITEMS:
+        raise HTTPException(status_code=400, detail=f"Trop d'exercices en une fois ({MAX_BATCH_ITEMS} maximum par envoi).")
+    for i in items:
+        if not (i.get("text") or i.get("statement") or i.get("solver_id")):
+            raise HTTPException(status_code=400, detail="Un exercice est vide.")
+    workers = 2 if _IS_ANDROID else 3
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_solve_one, items))
+    summary = {k: sum(1 for r in results if r["status"] == k) for k in ("ok", "unrecognized", "error", "timeout")}
+    return {"results": results, "summary": summary}
+
+
+
 @app.get("/api/catalog")
 def catalog():
     return pro_router.catalog()
@@ -1038,6 +1209,52 @@ def quick(req: QuickRequest):
     out = correction_to_dict(corr)
     out["solver_id"] = sid
     return out
+
+
+class SolveSetRequest(BaseModel):
+    text: str
+
+
+SET_TOTAL_BUDGET_SECONDS = 120
+
+
+def solve_statement(text: str) -> dict:
+    """Résout un énoncé complet : chaque question est isolée (timeout propre, erreur propre)."""
+    import time as _t
+    start = _t.monotonic()
+    items = intake.split_statement(text)
+    results = []
+    for it in items:
+        defs = smart_input.extract_function_definitions(it.get("group", ""))
+        prep = intake.solve_one(it["text"], defs, None)
+        row = {"label": it["label"], "text": it["text"], "query": prep["text"], "ok": False}
+        if _t.monotonic() - start > SET_TOTAL_BUDGET_SECONDS:
+            row["error"] = "Question non traitée : temps total dépassé. Relancez-la seule."
+            results.append(row)
+            continue
+        try:
+            sid, corr = run_isolated(_task_quick, prep["text"])
+            row.update(ok=True, solver_id=sid, solver_label=pro_router.REGISTRY[sid].label if sid in pro_router.REGISTRY else sid,
+                       correction=correction_to_dict(corr))
+        except InputError as e:
+            row["error"] = str(e)
+            row["suggestions"] = getattr(e, "suggestions", [])
+        except concurrent.futures.TimeoutError:
+            row["error"] = "Calcul trop long pour le moteur local."
+        except Exception as e:  # noqa: BLE001
+            row["error"] = f"Question non résolue ({type(e).__name__})."
+        results.append(row)
+    solved = sum(1 for r in results if r["ok"])
+    return {"items": results, "summary": {"total": len(results), "solved": solved, "failed": len(results) - solved}}
+
+
+@app.post("/api/solve-set")
+def solve_set(req: SolveSetRequest):
+    if not req.text.strip():
+        raise HTTPException(status_code=400, detail="Saisissez ou collez un énoncé.")
+    if len(req.text) > 8000:
+        raise HTTPException(status_code=400, detail="Énoncé trop long (8000 caractères maximum).")
+    return solve_statement(req.text)
 
 
 @app.post("/api/ocr-text")
@@ -1079,6 +1296,30 @@ def online_key_delete():
     return {"configured": bool(settings_store.get_online_key())}
 
 
+class OnlineConfigRequest(BaseModel):
+    provider: str = "auto"
+    model: str = ""
+    base_url: str = ""
+
+
+@app.get("/api/online-config")
+def online_config_get():
+    cfg = settings_store.get_online_config()
+    key = settings_store.get_online_key() or ""
+    return {**cfg, "detected": online_mod.detect_provider(key, cfg["provider"]) if key else None,
+            "providers": online_mod.PROVIDER_LABELS}
+
+
+@app.post("/api/online-config")
+def online_config_set(req: OnlineConfigRequest):
+    if req.provider not in ("auto", "gemini", "groq", "openai", "anthropic"):
+        raise HTTPException(status_code=400, detail="Fournisseur inconnu.")
+    if req.base_url and not req.base_url.startswith("https://"):
+        raise HTTPException(status_code=400, detail="L'adresse du service doit commencer par https://")
+    settings_store.set_online_config(req.provider, req.model[:80], req.base_url[:300])
+    return online_config_get()
+
+
 @app.post("/api/online-solve")
 def online_solve(req: OnlineRequest):
     try:
@@ -1089,6 +1330,43 @@ def online_solve(req: OnlineRequest):
     out["online"] = True
     return out
 
+
+@app.post("/api/online-photo")
+async def online_photo(image: UploadFile = File(...), note: str = "", level: str = ""):
+    """Photo d'exercices envoyée directement à l'assistant en ligne (lecture + résolution de TOUTE la page :
+    manuscrit, problèmes rédigés, démonstrations). Réponse étiquetée « non vérifiée »."""
+    import base64
+    content = await image.read()
+    if len(content) > online_mod.MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image trop volumineuse (5 Mo maximum pour le mode en ligne).")
+    ctype = image.content_type or "image/png"
+    try:
+        corr = online_mod.ask_online(note, level, image_b64=base64.b64encode(content).decode("ascii"), image_type=ctype)
+    except InputError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    out = correction_to_dict(corr)
+    out["online"] = True
+    return out
+
+
+
+@app.post("/api/photo-ai-solve")
+async def photo_ai_solve(image: UploadFile = File(...)):
+    """Manuscrit / photo difficile : l'assistant TRANSCRIT seulement (texte des énoncés), puis le moteur local
+    résout chaque question : les réponses de calcul sont donc VÉRIFIÉES. Les questions que le moteur ne sait pas
+    traiter restent marquées « à traiter autrement » (assistant en ligne)."""
+    import base64
+    content = await image.read()
+    if len(content) > online_mod.MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image trop volumineuse (5 Mo maximum pour le mode en ligne).")
+    try:
+        text = online_mod.transcribe_image(base64.b64encode(content).decode("ascii"), image.content_type or "image/png")
+    except InputError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    from starlette.concurrency import run_in_threadpool
+    res = await run_in_threadpool(solve_statement, text)
+    res["ocr"] = {"text": text, "confidence": 100, "variant": "assistant", "fractions": 0}
+    return res
 
 
 @app.get("/api/thermodynamics-examples")

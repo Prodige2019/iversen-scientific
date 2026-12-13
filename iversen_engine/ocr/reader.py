@@ -37,6 +37,8 @@ tourner.
 from pathlib import Path
 from typing import Union, List, Dict
 
+import re
+
 import numpy as np
 from PIL import Image
 
@@ -197,3 +199,102 @@ def extract_line_candidates(image_path: Union[str, Path], max_candidates: int = 
 
     candidates.sort(key=lambda c: c["score"], reverse=True)
     return candidates[:max_candidates]
+
+
+def _ocr_langs() -> str:
+    """fra+eng si le modèle français est installé, sinon eng (les formules sont de toute façon quasi ASCII)."""
+    try:
+        langs = set(pytesseract.get_languages(config=""))
+    except Exception:  # noqa: BLE001
+        return "eng"
+    return "fra+eng" if {"fra", "eng"} <= langs else "eng"
+
+
+def _avg_conf(data: dict) -> float:
+    confs = [float(c) for c, t in zip(data["conf"], data["text"]) if str(t).strip() and float(c) >= 0]
+    return sum(confs) / len(confs) if confs else 0.0
+
+
+def extract_document(image_path: Union[str, Path]) -> Dict:
+    """Lecture d'une page ENTIÈRE (plusieurs exercices) : retourne le texte multi-lignes dans l'ordre de lecture.
+
+    Deux prétraitements sont essayés (binarisation adaptative et niveaux de gris simples) et celui dont la
+    confiance Tesseract moyenne est la meilleure est conservé ; le texte passe ensuite par `math_fix`.
+    Le texte est TOUJOURS renvoyé pour relecture : l'OCR généraliste ne lit pas les fractions empilées
+    ni les exposants réellement en exposant."""
+    from .math_fix import fix_text
+    _require_ocr()
+    image = Image.open(image_path)
+    image.load()
+    langs = _ocr_langs()
+    nfrac = 0
+    try:
+        from .fractions import flatten_fractions, merge_words
+        image, found = flatten_fractions(image, "eng")      # fractions empilées -> repères « ZQk »
+        nfrac = len(found)
+    except Exception:  # noqa: BLE001
+        nfrac, found = 0, []
+    variants = []
+    if not found:
+        try:
+            variants.append(("adaptatif", _preprocess(image)))
+        except Exception:  # noqa: BLE001
+            pass
+    g = image.convert("L")
+    scale = 1.0
+    if g.width < 1200:
+        scale = 1200 / g.width
+        g = g.resize((1200, int(g.height * scale)), Image.LANCZOS)
+    variants.append(("gris", g))
+    best_text, best_conf, best_name = "", -1.0, ""
+    for name, img in variants:
+        sc = scale if name == "gris" else 1.0
+        for psm in (6, 4):
+            try:
+                data = pytesseract.image_to_data(img, lang=langs, config=f"--psm {psm}", output_type=pytesseract.Output.DICT)
+            except Exception:  # noqa: BLE001
+                continue
+            words = merge_words(data, found, sc) if found else [(data["block_num"][i], data["par_num"][i], data["line_num"][i], data["text"][i]) for i in range(len(data["text"])) if str(data["text"][i]).strip()]
+            lines: Dict[tuple, List[str]] = {}
+            for b_, p_, l, w in words:
+                lines.setdefault((b_, p_, l), []).append(w)
+            text = "\n".join(" ".join(v) for v in lines.values())
+            conf = _avg_conf(data) * (1 + min(len(text), 400) / 4000)
+            if conf > best_conf and text.strip():
+                best_text, best_conf, best_name = text, conf, f"{name}/psm{psm}"
+    best_text = re.sub(r"\bX\b", "x", best_text)
+    best_text = re.sub(r"(?<=[\d)])X\b", "x", best_text)
+    best_text = re.sub(r"\b([fF])[XK]\)", "f(x)", best_text)
+    best_text = re.sub(r"\b([FGH])(?=\s*\(\s*x\s*\))", lambda m: m.group(1).lower(), best_text)
+    return {"text": fix_text(best_text), "raw": best_text, "confidence": round(max(best_conf, 0.0), 1), "variant": best_name, "lang": langs, "fractions": nfrac}
+def extract_all_lines(image_path: Union[str, Path]) -> List[str]:
+    """Toutes les lignes de texte d'une page, dans l'ORDRE DE LECTURE (haut -> bas, puis gauche -> droite).
+    Sert à lire une feuille entière (série d'exercices) : contrairement à `extract_line_candidates`, rien
+    n'est filtré ni limité à quelques candidats.
+    Passe d'abord par `extract_document` (fractions empilées, racines, exposants, corrections de symboles)."""
+    _require_ocr()
+    try:
+        txt = extract_document(image_path)["text"]
+        got = [l.strip() for l in txt.splitlines() if l.strip()]
+        if got:
+            return got
+    except OcrUnavailableError:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
+    image = Image.open(image_path)
+    processed = _preprocess(image)
+    data = pytesseract.image_to_data(processed, config="--psm 6", output_type=pytesseract.Output.DICT)
+    lines: Dict[tuple, List[str]] = {}
+    tops: Dict[tuple, int] = {}
+    lefts: Dict[tuple, int] = {}
+    for i in range(len(data["text"])):
+        word = data["text"][i].strip()
+        if not word:
+            continue
+        key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+        lines.setdefault(key, []).append(word)
+        tops[key] = min(tops.get(key, 10**9), data["top"][i])
+        lefts[key] = min(lefts.get(key, 10**9), data["left"][i])
+    order = sorted(lines, key=lambda k: (round(tops[k] / 12), lefts[k]))
+    return [" ".join(lines[k]) for k in order]

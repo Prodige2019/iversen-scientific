@@ -45,6 +45,8 @@ def parse_math_expression(expr_str: str, local_dict: Optional[dict] = None):
     implicite ("2x", "3x(x+1)") et l'exposant "^" en plus de "**", en plus de
     la syntaxe stricte habituelle — sans changer le résultat pour une saisie
     déjà stricte (2*x**3 continue de fonctionner à l'identique)."""
+    # [ ] et { } servent de parenthèses dans les cahiers (exp[ln(4x-1)], e^{-x}) : SymPy lirait des listes/ensembles.
+    expr_str = expr_str.replace("[", "(").replace("]", ")").replace("{", "(").replace("}", ")")
     return parse_expr(expr_str, local_dict=local_dict or {}, transformations=_TRANSFORMATIONS)
 
 

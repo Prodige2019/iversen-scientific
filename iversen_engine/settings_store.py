@@ -66,7 +66,23 @@ def save(values: dict) -> None:
 
 
 def get_online_key() -> Optional[str]:
-    return os.environ.get("IVERSEN_ONLINE_KEY") or os.environ.get("ANTHROPIC_API_KEY") or load().get("online_key") or None
+    """Clé du mode en ligne. Variables d'environnement acceptées : IVERSEN_ONLINE_KEY, GEMINI_API_KEY / GOOGLE_API_KEY
+    (gratuit), GROQ_API_KEY (gratuit), ANTHROPIC_API_KEY ; sinon la clé enregistrée dans les réglages."""
+    for name in ("IVERSEN_ONLINE_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY"):
+        if os.environ.get(name):
+            return os.environ[name]
+    return load().get("online_key") or None
+
+
+def get_online_config() -> dict:
+    """{"provider": "auto|gemini|groq|openai|anthropic", "model": str, "base_url": str} (les trois facultatifs)."""
+    cur = load()
+    return {"provider": cur.get("online_provider") or "auto", "model": cur.get("online_model") or "",
+            "base_url": cur.get("online_base_url") or ""}
+
+
+def set_online_config(provider: str = "auto", model: str = "", base_url: str = "") -> None:
+    save({"online_provider": provider, "online_model": model.strip(), "online_base_url": base_url.strip()})
 
 
 def set_online_key(key: str) -> None:

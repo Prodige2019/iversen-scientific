@@ -7,6 +7,7 @@ import sympy as sp
 from sympy import oo
 from sympy.calculus.util import continuous_domain
 
+from . import domain_guard as dg
 from .pro_common import (F, InputError, L, Lf, P, S_, add, boxed, conclude, new, num, solver, x, y)
 
 CAT = "Analyse"
@@ -29,40 +30,85 @@ def _domain(f: sp.Expr) -> sp.Set:
         return sp.S.Reals
 
 
-def _conditions(f: sp.Expr) -> List[tuple]:
-    """Liste (latex de la condition, explication) pour l'ensemble de définition."""
-    out = []
-    seen = set()
+def _relations(f: sp.Expr) -> List[tuple]:
+    """Conditions d'existence lues sur l'expression TELLE QU'ÉCRITE (non simplifiée) :
+    (latex, explication, relation SymPy). Indispensable pour les fonctions imbriquées : SymPy simplifie
+    exp(ln(u)) en u dès la lecture et perdrait la condition u > 0."""
+    out, seen = [], set()
+
+    def put(key, tex, why, rel):
+        if key not in seen:
+            seen.add(key)
+            out.append((tex, why, rel))
+
     for pw in f.atoms(sp.Pow):
         b, e = pw.as_base_exp()
         if not b.has(x):
             continue
+        if e.has(x):
+            put(("pos", b), f"{L(b)} > 0", "base strictement positive (exposant variable)", b > 0)
+            continue
         if e.is_negative or (e.is_Rational and e < 0):
-            k = ("den", b)
-            if k not in seen:
-                seen.add(k)
-                out.append((f"{L(b)} \\neq 0", "dénominateur non nul"))
+            put(("den", b), f"{L(b)} \\neq 0", "dénominateur non nul", sp.Ne(b, 0))
         if e.is_Rational and e.q % 2 == 0:
-            k = ("rad", b)
-            if k not in seen:
-                seen.add(k)
-                out.append((f"{L(b)} \\geq 0", "radicande positif ou nul"))
+            put(("rad", b), f"{L(b)} \\geq 0", "radicande positif ou nul", b >= 0)
     for lg in f.atoms(sp.log):
-        k = ("log", lg.args[0])
-        if k not in seen:
-            seen.add(k)
-            out.append((f"{L(lg.args[0])} > 0", "argument du logarithme strictement positif"))
+        put(("log", lg.args[0]), f"{L(lg.args[0])} > 0", "argument du logarithme strictement positif", lg.args[0] > 0)
     for tn in f.atoms(sp.tan):
-        k = ("tan", tn.args[0])
-        if k not in seen:
-            seen.add(k)
-            out.append((f"\\cos\\left({L(tn.args[0])}\\right) \\neq 0", "la tangente n'existe pas là où le cosinus s'annule"))
+        put(("tan", tn.args[0]), f"\\cos\\left({L(tn.args[0])}\\right) \\neq 0", "la tangente n'existe pas là où le cosinus s'annule", sp.Ne(sp.cos(tn.args[0]), 0))
+    for ct in f.atoms(sp.cot):
+        put(("cot", ct.args[0]), f"\\sin\\left({L(ct.args[0])}\\right) \\neq 0", "la cotangente n'existe pas là où le sinus s'annule", sp.Ne(sp.sin(ct.args[0]), 0))
     for a in f.atoms(sp.asin, sp.acos):
-        k = ("arc", a.args[0])
-        if k not in seen:
-            seen.add(k)
-            out.append((f"-1 \\leq {L(a.args[0])} \\leq 1", "argument de arcsin/arccos dans [−1 ; 1]"))
+        u = a.args[0]
+        put(("arc", u), f"-1 \\leq {L(u)} \\leq 1", "argument de arcsin/arccos dans [−1 ; 1]", sp.And(u >= -1, u <= 1))
     return out
+
+
+def _conditions(f: sp.Expr) -> List[tuple]:
+    return [(tex, why) for tex, why, _ in _relations(f)]
+
+
+def _rel_set(rel) -> sp.Set:
+    from sympy.solvers.inequalities import solve_univariate_inequality
+    if isinstance(rel, sp.Ne):
+        return sp.Complement(sp.S.Reals, sp.solveset(sp.Eq(rel.lhs, rel.rhs), x, sp.S.Reals))
+    if isinstance(rel, sp.And):
+        res = sp.S.Reals
+        for a in rel.args:
+            res = sp.Intersection(res, _rel_set(a))
+        return res
+    return solve_univariate_inequality(rel, x, relational=False)
+
+
+def domain_full(text: str, f_eval: sp.Expr):
+    """(ensemble de définition, [(latex, explication)]) : conditions de l'expression écrite ∩ domaine continu de sa forme simplifiée."""
+    try:
+        fu = P(text, evaluate=False)
+    except Exception:  # noqa: BLE001
+        fu = f_eval
+    rels = _relations(fu)
+    dom = sp.S.Reals
+    for tex, why, rel in rels:
+        try:
+            st = _rel_set(rel)
+        except Exception as e:  # noqa: BLE001
+            raise InputError(f"Impossible de résoudre la condition d'existence « {tex} » automatiquement.") from e
+        if isinstance(st, sp.ConditionSet) or (not isinstance(st, (sp.Interval, sp.Union, sp.FiniteSet, sp.Complement, sp.Intersection)) and st not in (sp.S.Reals, sp.S.EmptySet)):
+            raise InputError(f"Condition d'existence « {tex} » : ensemble de solutions non borné par intervalles (fonction périodique ?).")
+        dom = sp.Intersection(dom, st)
+    dom = sp.Intersection(dom, _domain(f_eval))
+    return sp.simplify(dom) if dom != sp.S.EmptySet else dom, [(tex, why) for tex, why, _ in rels]
+
+
+def _nice(v: sp.Expr) -> sp.Expr:
+    """Valeur exacte lisible : 4ln4−5 -> 8ln2−5 (SymPy renvoie parfois ln(256) − 5)."""
+    try:
+        # ln(256) -> 8 ln 2 : on décompose les logarithmes d'entiers en facteurs premiers
+        w = v.replace(lambda e: isinstance(e, sp.log) and e.args[0].is_Integer and e.args[0] > 3,
+                      lambda e: sum(m * sp.log(q) for q, m in sp.factorint(int(e.args[0])).items()))
+        return sp.expand_log(w, force=True)       # pas de simplify : il recombinerait 8 ln 2 en ln 256
+    except Exception:  # noqa: BLE001
+        return v
 
 
 @solver("domain", CAT, "Mathématiques", "Ensemble de définition", "3e–Université",
@@ -72,16 +118,13 @@ def domain(p):
     f = P(p["f"])
     c = new("Ensemble de définition", f"f(x) = {L(f)}")
     add(c, "Fonction étudiée", f"f(x) = {L(f)}", "On cherche les valeurs de x pour lesquelles f(x) existe dans ℝ.")
-    conds = _conditions(f)
+    D, conds = domain_full(p["f"], f)
     if conds:
         add(c, "Conditions d'existence", "\\begin{cases} " + " \\\\ ".join(a for a, _ in conds) + " \\end{cases}",
             "f est définie si et seulement si : " + " ; ".join(b for _, b in conds) + ".", weight=2)
     else:
         add(c, "Conditions d'existence", "\\text{aucune restriction}",
             "Fonction polynomiale, exponentielle, sinus, cosinus… : définie sur ℝ.")
-    D = _domain(f)
-    for cond, _ in conds:
-        pass
     add(c, "Résolution des conditions", f"D_f = {S_(D)}", "On résout chaque condition et on prend l'intersection des solutions.", weight=2)
     return conclude(c, f"D_f = {S_(D)}")
 
@@ -228,7 +271,7 @@ def _rule_for(f: sp.Expr) -> tuple:
 def derivative(p):
     f = P(p["f"])
     c = new("Dérivation", f"f(x) = {L(f)}")
-    D = _domain(f)
+    D, _ = domain_full(p["f"], f)
     add(c, "Ensemble de définition", f"D_f = {S_(D)}", "La dérivation se fait sur l'ensemble où f est définie.")
     rname, rule = _rule_for(f)
     add(c, "Règle appliquée", f"\\text{{{rname}}}", f"La structure de f est « {rname.lower()} » ; on applique la formule de dérivation correspondante.", rule, weight=1.5)
@@ -497,6 +540,78 @@ def _sample(lo, hi):
     return (lo + hi) / 2
 
 
+def _fmt(v) -> str:
+    """Nombre exact en LaTeX ; valeur approchée (Float) avec virgule décimale française."""
+    v = sp.sympify(v)
+    return Lf(v, 4) if (v.is_Float or v.has(sp.Float)) else L(v)
+
+
+def _extremum_text(kind: str, pt, v, ang: bool) -> str:
+    approx = sp.sympify(pt).has(sp.Float) or sp.sympify(v).has(sp.Float)
+    rel = "\\approx" if approx else "="
+    extra = " — point anguleux" if ang else ""
+    return "f(" + _fmt(pt) + ") " + rel + " " + _fmt(v) + " \\ (\\text{" + kind + " local" + extra + "})"
+
+
+def _numeric_zeros(gd: sp.Expr, lo, hi) -> List[sp.Float]:
+    """Zéros de gd sur ]lo ; hi[ trouvés numériquement (balayage + dichotomie) quand l'équation gd = 0 n'a pas de
+    solution exprimable (ex. 1/x = ln x). Les pôles (changement de signe par infini) sont écartés."""
+    import numpy as np
+    np.seterr(all="ignore")
+    fn = sp.lambdify(x, gd, "numpy")
+
+    def val(t):
+        with np.errstate(all="ignore"):
+            try:
+                r = np.asarray(fn(np.asarray(t, dtype=float)))
+            except Exception:  # noqa: BLE001
+                return np.full(np.shape(t), np.nan)
+        if np.iscomplexobj(r):
+            r = np.where(np.abs(r.imag) < 1e-12, r.real, np.nan)
+        return np.broadcast_to(r.astype(float), np.shape(t)).copy()
+
+    lo_f = None if lo == -oo else float(sp.N(lo))
+    hi_f = None if hi == oo else float(sp.N(hi))
+    L0 = lo_f if lo_f is not None else (hi_f - 200 if hi_f is not None else -200.0)
+    H0 = hi_f if hi_f is not None else (lo_f + 200 if lo_f is not None else 200.0)
+    extra = []
+    if lo_f is not None:
+        extra += [lo_f + 10.0 ** (-k) for k in range(2, 9)]
+    if hi_f is not None:
+        extra += [hi_f - 10.0 ** (-k) for k in range(2, 9)]
+    xs = np.concatenate([np.linspace(L0, H0, 6001), np.array(extra)])
+    xs = np.unique(xs[(xs > (lo_f if lo_f is not None else -np.inf)) & (xs < (hi_f if hi_f is not None else np.inf))])
+    ys = val(xs)
+    roots: List[float] = []
+    for i in range(len(xs) - 1):
+        a_, b_ = ys[i], ys[i + 1]
+        if not (np.isfinite(a_) and np.isfinite(b_)):
+            continue
+        if a_ == 0.0:
+            roots.append(float(xs[i]))
+            continue
+        if a_ * b_ < 0:
+            l, r_, fl = float(xs[i]), float(xs[i + 1]), float(a_)
+            for _ in range(100):
+                m = (l + r_) / 2
+                fm = float(val(np.array([m]))[0])
+                if not np.isfinite(fm):
+                    break
+                if fl * fm <= 0:
+                    r_ = m
+                else:
+                    l, fl = m, fm
+            m = (l + r_) / 2
+            fm = abs(float(val(np.array([m]))[0]))
+            if np.isfinite(fm) and fm <= 1e-6 * max(abs(a_), abs(b_), 1e-12) + 1e-9:
+                roots.append(m)
+    out: List[float] = []
+    for r_ in sorted(roots):
+        if not out or abs(r_ - out[-1]) > 1e-7:
+            out.append(r_)
+    return [sp.Float(round(r_, 9)) for r_ in out]
+
+
 @solver("function_study", CAT, "Mathématiques", "Étude complète d'une fonction (tableau de variations)", "1re–Université",
         [F("f", "f(x) =", "(x**2-1)/(x-2)")],
         [{"f": "x**3-3*x+2"}, {"f": "(x**2-1)/(x-2)"}, {"f": "x*exp(-x)"}, {"f": "ln(x)/x"}, {"f": "Abs(x-1)+x"}, {"f": "sqrt(x**2-4)"}],
@@ -506,10 +621,18 @@ def function_study(p):
     if not f.has(x):
         raise InputError("La fonction doit dépendre de x.")
     c = new("Étude de fonction", f"f(x) = {L(f)}")
-    dom = _domain(f)
-    conds = _conditions(f)
+    dom, conds = domain_full(p["f"], f)
     add(c, "Ensemble de définition", (("\\begin{cases} " + " \\\\ ".join(a for a, _ in conds) + " \\end{cases} \\Rightarrow\\ ") if conds else "") + f"D_f = {S_(dom)}",
         ("f existe si " + " ; ".join(b for _, b in conds) + ".") if conds else "Aucune restriction : f est définie sur ℝ.", weight=2)
+    try:
+        fu = P(p["f"], evaluate=False)
+        shown_u = sp.latex(fu, order="none")
+        if fu.has(sp.exp) and fu.has(sp.log) and shown_u != L(f):
+            add(c, "Simplification de l'expression", f"f(x) = {shown_u} = {L(f)} \\qquad (x \\in D_f)",
+                "Les fonctions exponentielle et logarithme se compensent, mais seulement là où l'expression est définie (ci-dessus).",
+                "e^{\\ln u}=u\\ (u>0) \\qquad \\ln\\left(e^{u}\\right)=u", weight=1.5)
+    except Exception:  # noqa: BLE001
+        pass
     # parité
     try:
         fm = f.subs(x, -x)
@@ -537,10 +660,12 @@ def function_study(p):
     if f.has(sp.Abs):
         brk = _abs_breaks(f)
         pieces = []
-        bounds = [-oo] + brk + [oo]
-        for lo, hi in zip(bounds[:-1], bounds[1:]):
-            g = _replace_abs(f, _sample(lo, hi))
-            pieces.append(f"{L(sp.simplify(sp.diff(g, x)))} & \\text{{si }} x \\in {S_(sp.Interval.open(lo, hi))}")
+        dom_list = list(dom.args) if isinstance(dom, sp.Union) else [dom]
+        for I in sorted([i for i in dom_list if isinstance(i, sp.Interval)], key=lambda i: float(sp.N(i.start)) if i.start != -oo else -1e18):
+            bounds = [I.start] + [r for r in brk if I.start < r < I.end] + [I.end]     # morceaux DANS le domaine seulement
+            for lo, hi in zip(bounds[:-1], bounds[1:]):
+                g = _replace_abs(f, _sample(lo, hi))
+                pieces.append(f"{L(sp.simplify(sp.diff(g, x)))} & \\text{{si }} x \\in {S_(sp.Interval.open(lo, hi))}")
         add(c, "Dérivée (par morceaux)", "f'(x) = \\begin{cases} " + " \\\\ ".join(pieces) + " \\end{cases}",
             "Avec une valeur absolue, on dérive sur chaque intervalle où l'expression intérieure garde un signe constant ; en chaque point de raccord, f n'est généralement pas dérivable.", "|u| = u \\text{ si } u\\ge0,\\ -u \\text{ sinon}", weight=2.5)
     else:
@@ -549,6 +674,8 @@ def function_study(p):
     # points d'étude et colonnes du tableau
     ivs = list(dom.args) if isinstance(dom, sp.Union) else [dom]
     ivs = sorted([i for i in ivs if isinstance(i, sp.Interval)], key=lambda i: float(sp.N(i.start)) if i.start != -oo else -1e18)
+    approx_rows: List[str] = []
+    approx_vals: List[sp.Float] = []
     xcols, dcols, fcols = [], [], []
     extrema, verticals, limits_txt = [], [], []
     horizontals = []
@@ -570,11 +697,16 @@ def function_study(p):
             try:
                 sol = sp.solveset(sp.Eq(gd, 0), x, sp.Interval.open(lo, hi))
             except Exception:  # noqa: BLE001
-                sol = sp.EmptySet
+                sol = None                       # inconnu : on cherche numériquement (jamais « aucune racine » par défaut)
             if isinstance(sol, sp.FiniteSet):
                 zs |= set(sol)
-            elif sol != sp.EmptySet:
-                raise InputError("Trop de points critiques pour un tableau exact (fonction périodique ?).")
+            elif sol is None or sol != sp.EmptySet:
+                num_roots = _numeric_zeros(gd, lo, hi)
+                if len(num_roots) > 12:
+                    raise InputError("f' s'annule une infinité de fois (fonction oscillante) : l'étude complète n'est pas tabulable ; utilisez la courbe.")
+                zs |= set(num_roots)
+                approx_rows.append(f"f'(x) = {L(gd)} = 0")
+                approx_vals.extend(num_roots)
         pts = sorted(set(bounds2) | zs, key=lambda v: float(sp.N(v)) if v not in (oo, -oo) else (1e18 if v == oo else -1e18))
         zeros_all += list(zs)
         if k > 0:
@@ -600,8 +732,8 @@ def function_study(p):
                 if val in (oo, -oo) and pt not in verticals:
                     verticals.append(pt)
             else:
-                xs_ = L(pt)
-                fv = L(sp.simplify(f.subs(x, pt)))
+                xs_ = _fmt(pt)
+                fv = _fmt(_nice(sp.simplify(f.subs(x, pt))))
             xcols.append(xs_)
             if pt in zs:
                 dcols.append("0")
@@ -622,8 +754,14 @@ def function_study(p):
                     if pt in inner and kind is None:
                         pass
                     elif kind:
-                        extrema.append((kind, pt, sp.simplify(f.subs(x, pt)), pt in inner))
+                        extrema.append((kind, pt, _nice(sp.simplify(f.subs(x, pt))), pt in inner))
                 prev_sign = sg
+    if approx_rows:
+        add(c, "Résolution numérique de f'(x) = 0",
+            "\\begin{aligned} " + " \\\\ ".join(dict.fromkeys(approx_rows)) + " \\end{aligned} \\quad \\Rightarrow \\quad "
+            + (",\\ ".join("x \\approx " + Lf(v, 4) for v in approx_vals[:6]) if approx_vals else "\\text{aucune solution : } f' \\text{ ne s'annule pas}"),
+            "Cette équation n'a pas de solution exprimable avec les fonctions usuelles (équation transcendante) : on encadre la solution "
+            "par dichotomie (précision 10⁻⁶). Le signe de f' entre ces valeurs est vérifié sur chaque intervalle.", weight=2.5)
     ncols = len(xcols)
     spec = "c|" + "c" * ncols
     table = ("\\begin{array}{" + spec + "} x & " + " & ".join(xcols) + " \\\\ \\hline f'(x) & " + " & ".join(dcols) +
@@ -635,8 +773,7 @@ def function_study(p):
         add(c, "Limites aux bornes", "\\begin{aligned} " + " \\\\ ".join(l_.replace("\\lim", "&\\lim", 1) for l_ in limits_txt) + " \\end{aligned}",
             "Calcul des limites aux bords de l'ensemble de définition.", weight=2.5)
     if extrema:
-        add(c, "Extremums locaux", " \\quad ".join(
-            f"f({L(pt)}) = {L(v)} \\ (\\text{{{kind} local{' — point anguleux' if ang else ''}}})" for kind, pt, v, ang in extrema),
+        add(c, "Extremums locaux", " \\quad ".join(_extremum_text(kind, pt, v, ang) for kind, pt, v, ang in extrema),
             "Un extremum local apparaît quand f' change de signe.", weight=2)
     else:
         add(c, "Extremums locaux", "\\text{aucun extremum local}", "f' ne change pas de signe.", weight=1)
@@ -678,4 +815,5 @@ def function_study(p):
     else:
         add(c, "Points anguleux", ", ".join(f"x = {L(r)}" for r in _abs_breaks(f)),
             "Aux points de raccord, comparer les nombres dérivés à gauche et à droite (voir « Dérivabilité et points anguleux »).", weight=1)
-    return conclude(c, "D_f = " + S_(dom) + (f";\\ \\text{{extremums : }}" + ",\\ ".join(f"f({L(pt)})={L(v)}" for _, pt, v, _a in extrema) if extrema else ""))
+    ext_txt = ",\\ ".join("f(" + _fmt(pt) + ")" + ("\\approx " if sp.sympify(v).has(sp.Float) else "=") + _fmt(v) for _, pt, v, _a in extrema)
+    return conclude(c, "D_f = " + S_(dom) + (";\\ \\text{extremums : }" + ext_txt if extrema else ""))

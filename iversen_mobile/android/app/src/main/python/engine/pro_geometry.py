@@ -331,3 +331,35 @@ def lines(p):
     add(c, "Vecteur normal", f"\\vec n {L(sp.Matrix([A_, B_]))}", "Pour ax + by + c = 0, (a ; b) est normal à la droite.", weight=1.5)
     eqp = sp.expand(B_ * (x - M[0]) - A_ * (y - M[1]))
     return conclude(c, f"{L(eqp)} = 0")
+
+
+@solver("points_basic", CAT, "Mathématiques", "Repérage : distance, milieu, vecteur AB", "4e–2de",
+        [F("mode", "Calcul demandé", "distance AB", "select", ["distance AB", "milieu de [AB]", "vecteur AB"]),
+         F("A", "A", "(1 ; 2)"), F("B", "B", "(3 ; 6)")],
+        [{"mode": "distance AB", "A": "(1;2)", "B": "(3;6)"}, {"mode": "milieu de [AB]", "A": "(1;2)", "B": "(3;6)"},
+         {"mode": "vecteur AB", "A": "(1;2;3)", "B": "(3;6;0)"}], ["distance", "milieu", "vecteur", "coordonnées", "repère", "longueur AB"])
+def points_basic(p):
+    A, B = vec(p["A"]), vec(p["B"])
+    if len(A) != len(B):
+        raise InputError("A et B doivent avoir le même nombre de coordonnées.")
+    dims = "xyz"[:len(A)]
+    c = new("Repérage", "A,\\ B")
+    add(c, "Données", f"{pt_L('A', A)} \\qquad {pt_L('B', B)}", "Coordonnées dans un repère orthonormé.", weight=0.5)
+    if p["mode"].startswith("distance"):
+        d = _norm(_sub(A, B))
+        terms = " + ".join(f"\\left({L(B[i])}-{L(A[i]) if not A[i].could_extract_minus_sign() else '(' + L(A[i]) + ')'}\\right)^2" for i in range(len(A)))
+        add(c, "Formule de la distance", f"AB = \\sqrt{{{terms}}} = \\sqrt{{{L(sp.simplify(sum((B[i] - A[i]) ** 2 for i in range(len(A)))))}}} = {exact_and_approx(d)}",
+            "Dans un repère orthonormé, AB est la racine carrée de la somme des carrés des différences de coordonnées.",
+            "AB=\\sqrt{(x_B-x_A)^2+(y_B-y_A)^2}", weight=3)
+        return conclude(c, f"AB = {exact_and_approx(d)}")
+    if p["mode"].startswith("milieu"):
+        M = tuple(sp.simplify((A[i] + B[i]) / 2) for i in range(len(A)))
+        for i, ax in enumerate(dims):
+            add(c, f"Coordonnée {ax}", f"{ax}_M = \\frac{{{ax}_A + {ax}_B}}{{2}} = \\frac{{{L(A[i])} + {L(B[i]) if not B[i].could_extract_minus_sign() else '(' + L(B[i]) + ')'}}}{{2}} = {L(M[i])}",
+                "Moyenne des coordonnées.", "x_M=\\frac{x_A+x_B}{2}", weight=2)
+        return conclude(c, pt_L("M", M))
+    v = _sub(A, B)
+    add(c, "Coordonnées du vecteur", f"\\overrightarrow{{AB}} = \\left({' ; '.join(f'{ax}_B-{ax}_A' for ax in dims)}\\right) = {vec_L(v, '', False)}",
+        "On soustrait les coordonnées de l'origine à celles de l'extrémité.", "\\overrightarrow{AB}(x_B-x_A\\ ;\\ y_B-y_A)", weight=3)
+    add(c, "Norme", f"\\|\\overrightarrow{{AB}}\\| = AB = {exact_and_approx(_norm(v))}", "La norme du vecteur est la distance AB.", weight=1)
+    return conclude(c, vec_L(v, "AB"))

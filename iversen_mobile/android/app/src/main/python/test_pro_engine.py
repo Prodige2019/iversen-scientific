@@ -814,3 +814,429 @@ def test_api_returns_figure(client):
     assert r.status_code == 200 and r.json()["figure"]["traces"]
     r = client.post("/api/solve", json={"solver_id": "pgcd_ppcm", "params": {"a": "12", "b": "18"}})
     assert r.json()["figure"] is None
+
+
+# ------------------------------------------------------------------ fonctions mêlées / composées
+def test_square_and_curly_brackets_are_parentheses():
+    from engine.pro_common import P
+    x = sp.Symbol("x", real=True)
+    assert P("exp[ln(4x-1)]", evaluate=False).has(sp.log)
+    assert sp.simplify(P("e^{-x}") - sp.exp(-x)) == 0
+    assert sp.simplify(P("[x+1]*[x-1]") - (x**2 - 1)) == 0
+    assert sp.simplify(P("\\frac{x+1}{x-1}") - (x + 1) / (x - 1)) == 0
+    assert sp.simplify(P("\\sqrt{x}\\cdot\\ln(x)") - sp.sqrt(x) * sp.log(x)) == 0
+
+
+USER_EXPR = "(exp[log(4x-1)])/1-exp(x)"
+
+
+def test_user_reported_expression_all_entry_points(client):
+    """Cas rapporté : fonctions mêlées avec crochets ; le domaine doit rester ]1/4 ; +∞[ (ln(4x−1) existe)."""
+    r = client.post("/api/correct", json={"function_str": USER_EXPR})
+    assert r.status_code == 200
+    steps = {s["title"]: s["result_latex"] for s in r.json()["steps"]}
+    assert "\\left]\\frac{1}{4} \\, ; \\, +\\infty\\right[" in steps["Ensemble de définition"]
+    assert "Simplification de l'expression" in steps
+    assert "8 \\ln{\\left(2 \\right)}" in steps["Extremums locaux"]           # f(ln 4) = 8 ln 2 − 5
+    r = client.post("/api/quick", json={"text": "Calculer la dérivée de f(x)=" + USER_EXPR})
+    assert r.status_code == 200 and "4 - e^{x}" in r.json()["steps"][-1]["result_latex"]
+    r = client.post("/api/quick", json={"text": "Déterminer l'ensemble de définition de f(x)=" + USER_EXPR})
+    assert r.status_code == 200 and "\\frac{1}{4}" in r.json()["steps"][-1]["result_latex"]
+    r = client.post("/api/plot-data", json={"function_str": USER_EXPR})
+    xs = [a for a, b in zip(r.json()["x"], r.json()["y"]) if b is not None]
+    assert r.status_code == 200 and xs and min(xs) >= 0.25 - 1e-9              # rien n'est tracé là où f n'existe pas
+
+
+def _oracle_points():
+    import numpy as np
+    return [round(v, 4) + 0.00037 for v in np.linspace(-6, 6, 161)]
+
+
+@pytest.mark.parametrize("txt", __import__("mixed_functions").MIXED)
+def test_mixed_function_domain_and_derivative_match_independent_oracle(txt):
+    """Domaine ET dérivée comparés à un évaluateur réel écrit à part (ln d'un négatif = non défini, etc.)."""
+    from engine.pro_common import P
+    from engine.pro_calculus import domain_full
+    from mixed_functions import real_eval
+    x = sp.Symbol("x", real=True)
+    f, fu = P(txt), P(txt, evaluate=False)
+    D, _ = domain_full(txt, f)
+    pts = _oracle_points()
+    wrong = [v for v in pts if (real_eval(fu, v) is not None) != bool(D.contains(sp.Float(v)))]
+    assert not wrong, (txt, str(D), wrong[:3])
+    df = sp.lambdify(x, sp.diff(f, x), "math")
+    for v in pts:
+        a, b, c0 = real_eval(fu, v - 1e-6), real_eval(fu, v + 1e-6), real_eval(fu, v)
+        if None in (a, b, c0) or max(abs(a), abs(b)) > 1e100:
+            continue
+        num = (b - a) / 2e-6
+        if abs(num) < 1e8:
+            assert abs(float(df(v)) - num) <= 1e-3 * (1 + abs(num)), (txt, v)
+
+
+def test_mixed_functions_full_study_never_crashes_or_hangs():
+    import signal
+    from mixed_functions import MIXED
+
+    class _TO(Exception):
+        pass
+
+    def _h(*_):
+        raise _TO()
+
+    ok_oscillating = {"cos(exp(x))"}          # f' s'annule une infinité de fois : refus explicite et honnête
+    signal.signal(signal.SIGALRM, _h)
+    problems = []
+    for txt in MIXED:
+        signal.alarm(25)
+        try:
+            run_solver("function_study", {"f": txt})
+        except InputError as e:
+            if txt not in ok_oscillating:
+                problems.append((txt, str(e)[:60]))
+        except _TO:
+            problems.append((txt, "bloqué > 25 s"))
+        finally:
+            signal.alarm(0)
+    assert not problems, problems
+
+
+def test_transcendental_critical_points_are_found_numerically():
+    c = run_solver("function_study", {"f": "ln(x)/exp(x)"})
+    txt = " ".join(s.result_latex for s in c.steps)
+    assert "1{,}763" in txt and "0{,}09726" in txt                    # max de ln(x)·e^(−x) : x≈1,763 ; f≈0,0973
+    c = run_solver("function_study", {"f": "x^x"})
+    txt = " ".join(s.result_latex for s in c.steps)
+    assert "0{,}3679" in txt and "0{,}6922" in txt                    # min de x^x en 1/e : e^(−1/e)
+
+
+def test_abs_of_log_study():
+    txt = " ".join(s.result_latex for s in run_solver("function_study", {"f": "abs(ln(x))"}).steps)
+    assert "x \\in \\left]0 \\, ; \\, 1\\right[" in txt and "point anguleux" in txt
+
+
+# ------------------------------------------------------------------ énoncés rédigés « comme dans un cahier »
+from exercise_bank import BANK  # noqa: E402
+
+
+@pytest.mark.parametrize("statement,expected_solver,fragment", BANK, ids=[b[0][:50] for b in BANK])
+def test_exercise_bank_right_solver_and_right_answer(statement, expected_solver, fragment):
+    sid, corr = quick_solve(statement)
+    assert sid == expected_solver
+    blob = " ".join((s.result_latex or "") + " " + s.title for s in corr.steps)
+    assert fragment in blob
+
+
+@pytest.mark.parametrize("prose", [
+    "Un train part de Paris à 8h à 90 km/h, un autre de Lyon à 9h à 120 km/h. Quand se croisent-ils ?",
+    "Expliquer pourquoi le ciel est bleu", "blabla (((", "Bonjour, voici mon devoir",
+])
+def test_prose_is_reported_not_guessed(prose):
+    from engine.pro_common import NotRecognized
+    with pytest.raises(NotRecognized):
+        quick_solve(prose)
+
+
+def test_simple_physics_prose_is_solved_locally():
+    """Un problème « une formule » rédigé est résolu hors ligne (t = d / v = 5 h) ; les problèmes à plusieurs phases restent refusés."""
+    _, c = quick_solve("Un train part de Paris à 8h à 90 km/h. Combien de temps pour parcourir 450 km ?")
+    assert "5\\ \\mathrm{h}" in c.steps[-1].result_latex
+
+
+def test_integral_exponents_are_not_corrupted():
+    """Régression : ∫₀¹ 1/(1+x²) donnait ln3/2 (x² lu comme x2). Doit valoir π/4."""
+    _, c = quick_solve("Calculer l'intégrale I = ∫_0^1 1/(1+x²) dx")
+    assert "\\frac{\\pi}{4}" in c.steps[-1].result_latex
+    _, c = quick_solve("Calculer l'intégrale de 0 à 1 de x²")
+    assert "\\frac{1}{3}" in c.steps[-1].result_latex
+
+
+def test_unknown_words_are_rejected_not_read_as_letter_products():
+    from engine.pro_common import P
+    for bad in ("1/x à droite", "droite", "x pour tout réel"):
+        with pytest.raises(InputError):
+            P(bad)
+    assert P("xy+2") is not None and P("2xyz") is not None
+
+
+# ------------------------------------------------------------------ séries d'exercices : segmentation, documents, lot
+SHEET = """Exercice 1 : Résoudre dans ℝ les équations suivantes :
+a) x²−5x+6=0
+b) 2x+3=11
+c) |2x−1|=5
+Exercice 2
+1) Calculer la dérivée de f(x)=x²e^x
+2) Déterminer l'ensemble de définition de f(x)=√(x−1)/(x−2)
+3) Calculer la limite de (x²−1)/(x−1) quand x tend vers 1
+Exercice 3 : Un train part de Paris à 8h à 90 km/h. Combien de temps pour 450 km ?
+a) Calculer le PGCD de 252 et 198
+b) Résoudre le système :
+x+y=5 ; x−y=1
+Page 2/3"""
+
+
+def test_segmentation_splits_exercises_and_inherits_instruction():
+    from engine.segment import segment_text
+    seg = segment_text(SHEET)
+    titles = [e["title"] for e in seg["exercises"]]
+    assert titles == ["Exercice 1", "Exercice 2", "Exercice 3"]
+    ex1 = seg["exercises"][0]["items"]
+    assert [i["text"] for i in ex1] == ["x²−5x+6=0", "2x+3=11", "|2x−1|=5"]
+    assert all(i["context"].startswith("Résoudre dans ℝ les équations") for i in ex1)        # consigne héritée
+    assert all(i["detected"]["solver_id"] == "equation" for i in ex1)
+    ex3 = seg["exercises"][2]["items"]
+    assert ex3[-1]["detected"]["solver_id"] == "system"                                      # ligne coupée recollée
+    assert "x+y=5" in ex3[-1]["statement"] and "Page" not in seg["exercises"][2]["items"][-1]["statement"]
+    train = [i for e in seg["exercises"] for i in e["items"] if "train" in i["text"]]
+    assert len(train) == 1                      # ce problème simple est désormais résolu localement (loi v = d/t)
+    assert seg["stats"]["items"] == 9 and seg["stats"]["recognized"] == 9
+
+
+def test_own_instruction_overrides_inherited_context():
+    from engine.segment import compose
+    assert compose("Résoudre dans ℝ", "x²−4=0") == "Résoudre dans ℝ : x²−4=0"
+    assert compose("Résoudre dans ℝ", "Calculer la dérivée de x²") == "Calculer la dérivée de x²"
+
+
+def _docx_bytes(build):
+    import io
+    from docx import Document
+    d = Document()
+    build(d)
+    buf = io.BytesIO()
+    d.save(buf)
+    return buf.getvalue()
+
+
+def test_docx_reads_text_tables_word_equations_and_superscripts():
+    from lxml import etree
+    from engine.documents import extract_document
+    M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+    def build(d):
+        d.add_paragraph("Exercice 1")
+        p = d.add_paragraph("a) Résoudre x")
+        r = p.add_run("2")
+        r.font.superscript = True                       # x² saisi avec la mise en forme « exposant » de Word
+        p.add_run("-5x+6=0")
+        p2 = d.add_paragraph("b) Calculer la dérivée de ")
+        p2._p.append(etree.fromstring(                  # équation de l'éditeur d'équations Word : f(x)=x²/(x+1)
+            f'<m:oMath xmlns:m="{M}"><m:r><m:t>f(x)=</m:t></m:r><m:f><m:num><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e>'
+            f'<m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:num><m:den><m:r><m:t>x+1</m:t></m:r></m:den></m:f></m:oMath>'))
+        t = d.add_table(rows=1, cols=2)
+        t.cell(0, 0).text, t.cell(0, 1).text = "c) pgcd(84,126)", "d) Factoriser x²−4"
+
+    r = extract_document("serie.docx", _docx_bytes(build))
+    text = "\n".join(r["lines"])
+    assert "x^2-5x+6=0" in text                                          # exposant Word -> ^2
+    assert "f(x)=(x^(2))/(x+1)" in text                                   # équation Word lue
+    assert "pgcd(84,126)" in text and "Factoriser x²−4" in text           # tableau lu
+    from engine.segment import segment_lines
+    seg = segment_lines(r["lines"])
+    sids = [i["detected"]["solver_id"] for e in seg["exercises"] for i in e["items"]]
+    assert sids == ["equation", "derivative", "pgcd_ppcm", "expression_ops"]
+
+
+def test_pdf_with_text_and_scanned_pdf():
+    import io
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    from engine.documents import extract_document
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    y = 780
+    for line in ["Exercice 1", "a) Resoudre 2x+3=11", "b) Calculer le PGCD de 252 et 198", "c) Factoriser x^2-4"]:
+        c.drawString(60, y, line)
+        y -= 24
+    c.showPage()
+    c.save()
+    r = extract_document("feuille.pdf", buf.getvalue())
+    assert r["kind"] == "pdf" and not r["needs_ocr"] and any("PGCD" in l for l in r["lines"])
+    from engine.segment import segment_lines
+    seg = segment_lines(r["lines"])
+    assert [i["detected"]["solver_id"] for e in seg["exercises"] for i in e["items"]] == ["equation", "pgcd_ppcm", "expression_ops"]
+    # PDF scanné : aucune couche texte -> signalé, jamais d'exercices inventés
+    from PIL import Image
+    buf2 = io.BytesIO()
+    img = Image.new("RGB", (600, 300), "white")
+    c2 = canvas.Canvas(buf2, pagesize=A4)
+    from reportlab.lib.utils import ImageReader
+    c2.drawImage(ImageReader(img), 50, 400, 400, 200)
+    c2.showPage()
+    c2.save()
+    r2 = extract_document("scan.pdf", buf2.getvalue())
+    assert r2["needs_ocr"] or not any(l.strip() for l in r2["lines"])
+
+
+def test_unsupported_and_corrupt_documents_give_clear_errors():
+    from engine.documents import extract_document
+    for name, data in (("a.doc", b"x"), ("a.xyz", b"x"), ("a.docx", b"not a zip"), ("a.pdf", b"%PDF-broken"), ("a.txt", b"")):
+        with pytest.raises(InputError):
+            extract_document(name, data)
+    assert extract_document("a.txt", "x²−4=0\n2x=6".encode("utf-8"))["lines"] == ["x²−4=0", "2x=6"]
+
+
+def test_ocr_fixes_dangerous_silent_misreadings():
+    from engine.ocr_fix import fix_ocr_line, suspicious_exponent
+    assert fix_ocr_line("x*2-5x+6=0") == "x^2-5x+6=0"            # sinon : x·2−5x+6=0 -> réponse FAUSSE sans erreur
+    assert fix_ocr_line("In(x)=1") == "ln(x)=1"
+    assert fix_ocr_line("2*x+3=11") == "2*x+3=11"                 # une vraie multiplication n'est jamais touchée
+    assert fix_ocr_line("3*2") == "3*2"
+    assert suspicious_exponent("x2-5x+6=0") and not suspicious_exponent("2x+3=11") and not suspicious_exponent("x^2-4")
+    from engine.segment import segment_lines
+    seg = segment_lines(["Résoudre dans R : x*2-5x+6=0"], ocr=True)
+    it = seg["exercises"][0]["items"][0]
+    assert "x^2" in it["statement"] and it["detected"]["solver_id"] == "equation"
+    seg = segment_lines(["x2-5x+6=0"])
+    assert seg["exercises"][0]["items"][0]["check_exponent"] is True
+
+
+def test_batch_isolates_failures_and_reports_each_status(client):
+    items = [
+        {"id": "a", "text": "x²−5x+6=0", "context": "Résoudre dans ℝ"},
+        {"id": "b", "text": "Un train part de Paris à 8h. Combien de temps ?"},
+        {"id": "c", "text": "Calculer la dérivée de f(x)=9**9**9"},
+        {"id": "d", "text": "Calculer le PGCD de 84 et 126"},
+        {"id": "e", "text": "Calculer 1/0"},
+    ]
+    r = client.post("/api/solve-batch", json={"items": items})
+    assert r.status_code == 200
+    res = {x["id"]: x for x in r.json()["results"]}
+    assert res["a"]["status"] == "ok" and "2 \\; ; \\; 3" in res["a"]["correction"]["steps"][-1]["result_latex"]
+    assert res["b"]["status"] == "unrecognized"
+    assert res["c"]["status"] == "error" and "démesur" in res["c"]["message"]
+    assert res["d"]["status"] == "ok" and "42" in res["d"]["correction"]["steps"][-1]["result_latex"]
+    assert res["e"]["status"] == "error"                                      # un échec n'interrompt pas les autres
+    assert r.json()["summary"] == {"ok": 2, "unrecognized": 1, "error": 2, "timeout": 0}
+
+
+def test_batch_limits_and_validation(client):
+    assert client.post("/api/solve-batch", json={"items": []}).status_code == 400
+    assert client.post("/api/solve-batch", json={"items": [{"id": "x"}]}).status_code == 400
+    many = [{"id": str(i), "text": "2x=4", "context": "Résoudre"} for i in range(26)]
+    assert client.post("/api/solve-batch", json={"items": many}).status_code == 400
+
+
+def test_import_document_endpoint_end_to_end(client):
+    r = client.post("/api/import-document", files={"file": ("serie.txt", SHEET.encode("utf-8"), "text/plain")})
+    assert r.status_code == 200
+    d = r.json()
+    assert d["extraction"]["kind"] == "text" and d["segmentation"]["stats"]["items"] == 9
+    r = client.post("/api/import-document", files={"file": ("x.doc", b"abc", "application/msword")})
+    assert r.status_code == 400 and ".docx" in r.json()["detail"]
+    r = client.post("/api/segment", json={"lines": ["a) 2x+3=11"], "ocr": True})
+    assert r.status_code == 200 and r.json()["stats"]["items"] == 1
+    assert client.post("/api/segment", json={"text": ""}).status_code == 400
+
+
+def test_series_end_to_end_matches_expected_answers(client):
+    seg = client.post("/api/segment", json={"text": SHEET}).json()
+    items = [{"id": i["id"], "text": i["text"], "context": i["context"]} for e in seg["exercises"] for i in e["items"]]
+    out = []
+    for k in range(0, len(items), 4):
+        out += client.post("/api/solve-batch", json={"items": items[k:k + 4]}).json()["results"]
+    st = {r["id"]: r["status"] for r in out}
+    assert list(st.values()).count("ok") == 9 and list(st.values()).count("unrecognized") == 0
+
+
+# ---------------------------------------------------------------- clé gratuite : Gemini / Groq
+def _fake_urlopen(captured, reply):
+    import io, json as _json
+
+    class R(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake(req, timeout=0):
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["body"] = _json.loads(req.data.decode())
+        return R(_json.dumps(reply).encode())
+    return fake
+
+
+def test_provider_is_detected_from_the_key():
+    from engine.online import detect_provider
+    assert detect_provider("AIzaSyEXAMPLE") == "gemini"
+    assert detect_provider("gsk_abc") == "groq"
+    assert detect_provider("sk-ant-api03-x") == "anthropic"
+    assert detect_provider("AIzaSy", "groq") == "groq"
+
+
+def test_gemini_free_key_request_and_reply(monkeypatch, tmp_path):
+    import settings_store
+    monkeypatch.setattr(settings_store, "_cached", tmp_path)
+    for v in ("IVERSEN_ONLINE_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    settings_store.set_online_key("AIzaSyFAKEKEY1234567890")
+    cap = {}
+    reply = {"candidates": [{"content": {"parts": [{"text": '{"title":"T","steps":[{"title":"a","latex":"x","explanation":"e"}],"final_latex":"x=2"}'}]}}]}
+    monkeypatch.setattr(online.urllib.request, "urlopen", _fake_urlopen(cap, reply))
+    c = online.ask_online("Résoudre 2x=4")
+    assert "generativelanguage.googleapis.com" in cap["url"] and "gemini" in cap["url"]
+    assert cap["headers"]["x-goog-api-key"] == "AIzaSyFAKEKEY1234567890"
+    assert cap["body"]["systemInstruction"]["parts"][0]["text"] and cap["body"]["contents"][0]["parts"][-1]["text"].startswith("Exercice")
+    assert c.steps[-1].warning and "x=2" in c.steps[-1].result_latex
+
+
+def test_gemini_photo_is_sent_as_inline_data(monkeypatch, tmp_path):
+    import base64, settings_store
+    monkeypatch.setattr(settings_store, "_cached", tmp_path)
+    for v in ("IVERSEN_ONLINE_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    settings_store.set_online_key("AIzaSyFAKEKEY1234567890")
+    cap = {}
+    monkeypatch.setattr(online.urllib.request, "urlopen", _fake_urlopen(cap, {"candidates": [{"content": {"parts": [{"text": "1) Résoudre x^2=4"}]}}]}))
+    txt = online.transcribe_image(base64.b64encode(b"\x89PNG....").decode(), "image/png")
+    assert txt.startswith("1)")
+    assert any("inlineData" in p for p in cap["body"]["contents"][0]["parts"])
+
+
+def test_gemini_falls_back_to_next_model_on_404(monkeypatch, tmp_path):
+    import io, json as _json, settings_store, urllib.error
+    monkeypatch.setattr(settings_store, "_cached", tmp_path)
+    for v in ("IVERSEN_ONLINE_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    settings_store.set_online_key("AIzaSyFAKEKEY1234567890")
+    calls = []
+
+    class R(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake(req, timeout=0):
+        calls.append(req.full_url)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(req.full_url, 404, "nf", {}, None)
+        return R(_json.dumps({"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}).encode())
+    monkeypatch.setattr(online.urllib.request, "urlopen", fake)
+    online.transcribe_image("QUJD", "image/png")
+    assert len(calls) == 2 and calls[0] != calls[1]
+
+
+def test_groq_key_uses_openai_format(monkeypatch, tmp_path):
+    import settings_store
+    monkeypatch.setattr(settings_store, "_cached", tmp_path)
+    for v in ("IVERSEN_ONLINE_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    settings_store.set_online_key("gsk_FAKEFAKEFAKE")
+    cap = {}
+    monkeypatch.setattr(online.urllib.request, "urlopen", _fake_urlopen(cap, {"choices": [{"message": {"content": "1) a"}}]}))
+    online.transcribe_image("QUJD", "image/png")
+    assert "api.groq.com" in cap["url"] and cap["headers"]["authorization"] == "Bearer gsk_FAKEFAKEFAKE"
+    assert cap["body"]["messages"][1]["content"][1]["type"] == "image_url"
+
+
+def test_online_config_endpoint(client, monkeypatch, tmp_path):
+    import settings_store
+    monkeypatch.setattr(settings_store, "_cached", tmp_path)
+    r = client.post("/api/online-config", json={"provider": "groq", "model": "x/y"})
+    assert r.status_code == 200 and r.json()["provider"] == "groq"
+    assert client.post("/api/online-config", json={"provider": "nope"}).status_code == 400
+    assert client.post("/api/online-config", json={"provider": "openai", "base_url": "http://insecure"}).status_code == 400

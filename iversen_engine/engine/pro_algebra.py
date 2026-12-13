@@ -8,7 +8,8 @@ import sympy as sp
 from sympy import oo
 from sympy.calculus.util import continuous_domain
 
-from .pro_common import (F, InputError, L, P, S_, add, boxed, conclude, new, normalize_text, solset, solver, x)
+from .pro_common import (F, InputError, L, P, S_, add, boxed, conclude, new, normalize_text, parse_interval, solset, solver, x)
+from . import domain_guard as dg
 
 CAT = "Algèbre"
 REL = re.compile(r"(<=|>=|!=|<|>|=)")
@@ -249,8 +250,9 @@ def _abs_cases(c, f: sp.Expr) -> Optional[List[sp.Expr]]:
 
 @solver("equation", CAT, "Mathématiques", "Équation (tout type)", "6e–Université",
         [F("eq", "Équation", "x^4 - 5x^2 + 4 = 0", hint="ex. 2cos(x)-1=0 ; |2x-1|=5 ; sqrt(2x+1)=x-1"),
-         F("domain", "Résoudre dans", "ℝ", "select", ["ℝ", "ℂ"])],
-        [{"eq": "3x+2=11", "domain": "ℝ"}, {"eq": "x^2-5x+6=0", "domain": "ℝ"}, {"eq": "x^4-5x^2+4=0", "domain": "ℝ"},
+         F("domain", "Résoudre dans", "ℝ", "select", ["ℝ", "ℂ"]),
+         F("interval", "Sur l'intervalle (facultatif)", "", hint="ex. [0 ; 2π] ou ]-π ; π]", optional=True)],
+        [{"eq": "3x+2=11", "domain": "ℝ"}, {"eq": "cos(x)=sin(x)", "domain": "ℝ", "interval": "[0 ; 2π]"}, {"eq": "x^2-4=0", "domain": "ℝ", "interval": "[0 ; 5]"}, {"eq": "3x+2=11", "domain": "ℝ"}, {"eq": "x^2-5x+6=0", "domain": "ℝ"}, {"eq": "x^4-5x^2+4=0", "domain": "ℝ"},
          {"eq": "2cos(x)-1=0", "domain": "ℝ"}, {"eq": "2cos(x)^2-cos(x)-1=0", "domain": "ℝ"}, {"eq": "|2x-1|=5", "domain": "ℝ"},
          {"eq": "sqrt(2x+1)=x-1", "domain": "ℝ"}, {"eq": "(x+1)/(x-2)=3", "domain": "ℝ"}, {"eq": "exp(2x)-3exp(x)+2=0", "domain": "ℝ"},
          {"eq": "ln(x)+ln(x-1)=ln(6)", "domain": "ℝ"}, {"eq": "x^3-6x^2+11x-6=0", "domain": "ℝ"}, {"eq": "x^2+x+1=0", "domain": "ℂ"}],
@@ -258,11 +260,14 @@ def _abs_cases(c, f: sp.Expr) -> Optional[List[sp.Expr]]:
 def equation(p):
     lhs, rhs = _split_eq(p["eq"])
     f = sp.expand(lhs - rhs)
-    c = new("Résolution d'équation", f"{L(lhs)} = {L(rhs)}")
+    iv = parse_interval(p["interval"]) if p.get("interval", "").strip() else None
+    c = new("Résolution d'équation", f"{L(lhs)} = {L(rhs)}" + (f" \\quad (x \\in {S_(iv)})" if iv is not None else ""))
     add(c, "Équation à résoudre", f"{L(lhs)} = {L(rhs)}", "On ramène tout dans un membre : f(x) = 0.", weight=0.5)
     if p["domain"] == "ℂ":
         try:
-            ss = sp.solve(f, x, dict=False)
+            # x est déclaré RÉEL dans tout le moteur : pour chercher des racines complexes on passe à un symbole complexe
+            zc = sp.Symbol("x")
+            ss = sp.solve(f.subs(x, zc), zc, dict=False)
         except Exception as e:  # noqa: BLE001
             raise InputError("Résolution dans ℂ impossible : " + str(e)[:80])
         add(c, "Résolution dans ℂ", solset(ss), "Les racines complexes d'un polynôme de degré n sont au nombre de n, comptées avec multiplicité.", weight=3)
@@ -274,10 +279,33 @@ def equation(p):
     has_den = den_.has(x)
     radical = any(pw.exp.is_Rational and pw.exp.q != 1 and pw.base.has(x) for pw in f.atoms(sp.Pow))
 
+    # Domaine NATUREL de l'écriture non simplifiée : exp(ln(x-5)) n'existe que pour x > 5, même si SymPy
+    # l'a réduit à x-5 dès la lecture. Tout candidat hors de cet ensemble sera rejeté plus bas.
+    _txt_sides = normalize_text(p["eq"]).split("=")
+    _raws = [dg.raw_expr(t) for t in _txt_sides]
+    _raws = [r for r in _raws if r is not None]
+    nat_dom = dg.natural_domain(*_raws) if _raws else sp.S.Reals
+    nat_conds = dg.condition_lines(*_raws) if _raws else []
+    if nat_conds and not (f.has(sp.log) or radical or has_den):
+        add(c, "Conditions d'existence",
+            "\\begin{cases} " + " \\\\ ".join(a for a, _ in nat_conds) + " \\end{cases} \\Rightarrow\\ D = " + S_(nat_dom),
+            "Dans l'énoncé, " + " ; ".join(b for _, b in nat_conds) + ". On ne retiendra que les solutions appartenant à D, même si l'on simplifie ensuite l'écriture.",
+            warning="Exemple : e^{ln u} = u n'est vrai que pour u > 0 — la simplification fait perdre cette condition.", weight=2)
+
     if f.has(sp.Abs):
         sols = _abs_cases(c, f)
     elif f.has(sp.sin) or f.has(sp.cos) or f.has(sp.tan):
         sols = _trig_equation(c, f, lhs, rhs)
+        if sols is not None and iv is not None:
+            try:
+                sv = sp.solveset(f, x, iv)
+            except Exception:  # noqa: BLE001
+                sv = None
+            if isinstance(sv, sp.FiniteSet) or sv == sp.S.EmptySet:
+                ss_iv = sorted(list(sv), key=lambda v: float(sp.N(v)))
+                add(c, f"Solutions dans {S_(iv)}", solset(ss_iv, "\\mathcal{S}"),
+                    "On retient, parmi les solutions générales (k ∈ ℤ), celles qui appartiennent à l'intervalle demandé.", weight=2.5)
+                return conclude(c, solset(ss_iv, "\\mathcal{S}") if ss_iv else "\\mathcal{S}=\\varnothing")
         if sols is not None:
             return conclude(c, solset(sols, "\\mathcal{S}_{[0;2\\pi[}") if sols else "\\mathcal{S}=\\varnothing",
                             "Les solutions générales (k ∈ ℤ) figurent à l'étape précédente ; ci-dessus, celles de [0 ; 2π[.")
@@ -392,6 +420,18 @@ def equation(p):
             except Exception as e:  # noqa: BLE001
                 raise InputError("Cette équation n'admet pas de forme exacte exploitable : utilisez la résolution approchée en ligne. " + str(e)[:60])
         add(c, "Résolution", solset(sols), "Résolution symbolique exacte avec vérification dans le domaine.", weight=3)
+    if iv is not None:
+        inside = [r for r in sols if iv.contains(r) is not sp.false]
+        add(c, f"Restriction à {S_(iv)}", f"\\mathcal{{S}}_{{{S_(iv)}}} = " + (", ".join(L(r) for r in inside) if inside else "\\varnothing"),
+            "On ne garde que les solutions qui appartiennent à l'intervalle imposé par l'énoncé.", weight=1.5)
+        sols = inside
+    keep, bad = dg.filter_solutions(sols, nat_dom)
+    if bad:
+        add(c, "Solutions rejetées (hors du domaine)",
+            ", ".join(L(r) for r in bad) + " \\notin " + S_(nat_dom),
+            "Ces valeurs annulent l'équation simplifiée mais ne vérifient pas les conditions d'existence de l'énoncé de départ : ce ne sont pas des solutions.",
+            warning="Toujours confronter les candidats aux conditions d'existence (logarithme, racine, dénominateur).", weight=2)
+        sols = keep
     _check(c, lhs, rhs, sols)
     add(c, "Conclusion", solset(sols), "Ensemble des solutions réelles." if sols else "L'équation n'a pas de solution réelle.", weight=1)
     return conclude(c, solset(sols))
@@ -499,7 +539,8 @@ def _solve_ineq_set(f: sp.Expr, op: str) -> sp.Set:
 
 
 @solver("inequality", CAT, "Mathématiques", "Inéquation (tout type)", "4e–Université",
-        [F("ineq", "Inéquation", "(x-1)/(x+2) >= 0", hint="ex. x^2-3x+2<0 ; sqrt(x+1)<x-1 ; |x-2|<=3 ; ln(x)>1")],
+        [F("ineq", "Inéquation", "(x-1)/(x+2) >= 0", hint="ex. x^2-3x+2<0 ; sqrt(x+1)<x-1 ; |x-2|<=3 ; ln(x)>1"),
+         F("interval", "Sur l'intervalle (facultatif)", "", hint="ex. [0 ; 5]", optional=True)],
         [{"ineq": "x^2-3x+2<0"}, {"ineq": "(x-1)/(x+2)>=0"}, {"ineq": "sqrt(x+1)<x-1"}, {"ineq": "|x-2|<=3"},
          {"ineq": "x^3-x>0"}, {"ineq": "ln(x)-1>0"}, {"ineq": "2x+3>x-5"}], ["inéquation", "tableau de signes"])
 def inequality(p):
@@ -510,6 +551,9 @@ def inequality(p):
     add(c, "Mise sous forme f(x) ⋚ 0", f"f(x) = {L(sp.factor(f)) if f.is_rational_function(x) else L(f)} {_REL_TXT[op]} 0",
         "On passe tout dans le membre de gauche et on factorise.", weight=1.5)
     dom = _domain(f)
+    _raws = [r for r in (dg.raw_expr(t) for t in (normalize_text(p["ineq"]).replace("<=", "<").replace(">=", ">").replace("!=", "<").replace("<", "|").replace(">", "|").split("|"))) if r is not None]
+    nat_dom = dg.natural_domain(*_raws) if _raws else sp.S.Reals
+    dom = sp.Intersection(dom, nat_dom) if nat_dom != sp.S.Reals else dom
     if dom != sp.S.Reals:
         add(c, "Ensemble de validité", f"D = {S_(dom)}", "On travaille uniquement là où l'expression est définie.", weight=1.5)
     if f.is_rational_function(x) and not f.has(sp.Abs):
@@ -525,6 +569,17 @@ def inequality(p):
         add(c, "Inéquation irrationnelle", "\\sqrt{u} < v \\iff u \\ge 0,\\ v > 0,\\ u < v^2 \\qquad \\sqrt{u} > v \\iff (v<0 \\text{ et } u\\ge0) \\text{ ou } (v\\ge 0 \\text{ et } u>v^2)",
             "On discute selon le signe du second membre avant d'élever au carré.", weight=2)
     sol = _solve_ineq_set(f, op)
+    if p.get("interval", "").strip():
+        _iv = parse_interval(p["interval"])
+        _cut2 = sp.Intersection(sol, _iv)
+        add(c, "Restriction à l'intervalle", f"{S_(sol)} \\cap {S_(_iv)} = {S_(_cut2)}", "On ne garde que ce qui appartient à l'intervalle demandé.", weight=1.5)
+        sol = _cut2
+    if nat_dom != sp.S.Reals:
+        _cut = sp.Intersection(sol, nat_dom)
+        if _cut != sol:
+            add(c, "Intersection avec le domaine", f"{S_(sol)} \\cap {S_(nat_dom)} = {S_(_cut)}",
+                "Les valeurs hors du domaine de l'énoncé initial sont retirées.", weight=1.5)
+            sol = _cut
     add(c, "Ensemble des solutions", f"\\mathcal{{S}} = {S_(sol)}", "Lecture du tableau (ou de la résolution) et traduction en intervalles.", weight=3)
     return conclude(c, f"\\mathcal{{S}} = {S_(sol)}")
 

@@ -270,7 +270,18 @@ def fig_discrete(p):
     return _fig("Loi de probabilité", [_trace("bars", xs, ps, "P(X = x)", color="ink")], equal=False)
 
 
+def fig_points_basic(p):
+    A, B = vec(p["A"]), vec(p["B"])
+    if len(A) != 2:
+        return None
+    tr = [_trace("line", [A[0], B[0]], [A[1], B[1]], "[AB]", color="ink"), _pts([A, B], ["A", "B"], "Points", "red")]
+    if p["mode"].startswith("milieu"):
+        tr.append(_pts([((A[0] + B[0]) / 2, (A[1] + B[1]) / 2)], ["M"], "Milieu", "green"))
+    return _fig("Segment [AB]", tr)
+
+
 FIGURES: Dict[str, Callable[[dict], Optional[dict]]] = {
+    "points_basic": fig_points_basic,
     "circle": fig_circle, "triangle": fig_triangle, "quadrilateral": fig_quadrilateral, "lines": fig_lines, "vectors": fig_vectors,
     "barycentre": fig_barycentre, "oriented_angle": fig_oriented_angle, "projectile": fig_projectile, "regression": fig_regression,
     "rc_circuit": fig_rc, "kinetics": fig_kinetics, "normal_law": fig_normal, "discrete_law": fig_discrete,
