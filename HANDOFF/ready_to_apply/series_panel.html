@@ -1,0 +1,18 @@
+<!-- Remplace le contenu de <div class="tab-panel" id="tab-photo"> (ancien design) ; à re-styler lors du redesign (icônes SVG, pas d'emojis). -->
+<div class="tab-panel" id="tab-photo">
+  <div class="input-card"><b>Série d'exercices : photo, PDF, Word, texte</b>
+    <span>1. Importez une photo, un PDF, un document Word ou du texte · 2. Vérifiez les exercices détectés (chaque ligne est modifiable) · 3. Corrigez toute la série d'un coup, puis exportez-la.</span></div>
+  <div class="input-card" id="ocrButtons">
+    <button class="btn btn-primary" onclick="startScan('camera')">Prendre une photo</button>
+    <button class="btn btn-ghost" onclick="startScan('gallery')">Galerie</button>
+    <button class="btn btn-ghost" onclick="startDocument()">Fichier (PDF, Word, texte, image)</button>
+    <button class="btn btn-ghost" onclick="toggleManual()">Coller le texte</button>
+    <input type="file" id="scanCam" accept="image/*" capture="environment" style="display:none" onchange="onScanFile(event)">
+    <input type="file" id="scanFile" accept="image/*" style="display:none" onchange="onScanFile(event)">
+    <input type="file" id="docFile" accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp,.bmp,image/*,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" style="display:none" onchange="onDocFile(event)">
+  </div>
+  <div class="input-card" id="manualBox" style="display:none;"><textarea id="manualText" spellcheck="false" placeholder="Collez ici le texte de la série…"></textarea><button class="btn btn-primary" onclick="analyzeManual()">Analyser les exercices</button></div>
+  <div id="dropZone" class="drop-zone">Glissez-déposez ici un PDF, un document Word (.docx), un fichier texte ou une image</div>
+  <div id="scanStatus" class="hint-line" style="display:none;"></div>
+  <div id="seriesPanel" style="display:none;"></div>
+</div>
