@@ -1092,11 +1092,25 @@ class BatchRequest(BaseModel):
 MAX_BATCH_ITEMS = 25
 
 
+def _mark_uncertain(seg: dict, suspect: list, keep: bool = False) -> None:
+    """Questions dont la lecture n'est pas confirmée par une seconde lecture : `uncertain` (à vérifier avant de corriger)."""
+    import re as _re
+
+    def n(t):
+        return _re.sub(r"[^0-9a-zà-ÿ=+<>^/*()\[\]]", "", str(t).lower())
+    sus = [n(t) for t in suspect if len(n(t)) >= 4]
+    for ex in seg.get("exercises", []):
+        for it in ex.get("items", []):
+            t = n(it.get("text", ""))
+            it["uncertain"] = (keep and bool(it.get("uncertain"))) or (bool(t) and any(t in s or s in t for s in sus))
+
+
 def _task_import(filename: str, data: bytes):
     from engine.documents import extract_document
     from engine.segment import segment_lines
     ex = extract_document(filename, data)
     seg = segment_lines(ex["lines"])
+    _mark_uncertain(seg, ex.get("suspect") or [])
     return {
         "extraction": {"kind": ex["kind"], "pages": ex.get("pages"), "needs_ocr": ex.get("needs_ocr", False),
                        "warnings": ex.get("warnings", []), "n_lines": len(ex["lines"])},
@@ -1105,8 +1119,27 @@ def _task_import(filename: str, data: bytes):
     }
 
 
+async def _cross_check_with_assistant(out: dict, data: bytes, ctype: str) -> dict:
+    """Troisième lecture, indépendante de l'OCR : l'assistant transcrit la photo ; toute question dont le texte diverge est
+    marquée `uncertain`. L'assistant ne corrige rien, il sert de témoin."""
+    import base64
+    from starlette.concurrency import run_in_threadpool
+    from ocr.reader import diverging_lines
+    try:
+        text = await run_in_threadpool(online_mod.transcribe_image, base64.b64encode(data).decode("ascii"), ctype)
+    except Exception:  # noqa: BLE001
+        out["extraction"]["warnings"].append("Vérification par l'assistant indisponible (quota, connexion ou clé) : relisez les lignes.")
+        return out
+    ai = [l for l in text.splitlines() if l.strip()]
+    bad = diverging_lines(out["text"].splitlines(), ai)
+    _mark_uncertain(out["segmentation"], bad, keep=True)
+    n = sum(1 for e in out["segmentation"]["exercises"] for i in e["items"] if i.get("uncertain"))
+    out["extraction"]["warnings"].append(f"Lecture recoupée avec l'assistant : {n} ligne(s) à vérifier." if n else "Lecture recoupée avec l'assistant : aucune divergence.")
+    return out
+
+
 @app.post("/api/import-document")
-async def import_document(file: UploadFile = File(...)):
+async def import_document(file: UploadFile = File(...), verify: bool = False):
     """PDF, Word (.docx, équations comprises), texte ou image -> exercices détectés, prêts à être corrigés."""
     data = await file.read()
     try:
@@ -1117,6 +1150,9 @@ async def import_document(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail=str(e))
     except concurrent.futures.TimeoutError:
         raise HTTPException(status_code=422, detail="Ce document est trop long à analyser. Essayez page par page.")
+    if verify and (file.filename or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff")) \
+            and settings_store.get_online_key() and len(data) <= online_mod.MAX_IMAGE_BYTES:
+        out = await _cross_check_with_assistant(out, data, file.content_type or "image/jpeg")
     if out["extraction"]["needs_ocr"]:
         out["extraction"]["warnings"].append("Ce PDF ne contient pas de texte (document scanné) : prenez-le en photo avec le bouton « Prendre une photo ».")
     return out
@@ -1172,34 +1208,55 @@ def _solve_one(item: dict) -> dict:
 
 
 
-def _assist_item(item: dict, res: dict) -> dict:
-    """Énoncé non reconnu localement : l'assistant le traduit en commandes, le moteur local les résout (vérifié)."""
-    statement = res.get("statement", "")
-    try:
-        cmds = online_mod.formalize(statement)
-    except InputError:
-        return res
-    except Exception:  # noqa: BLE001
-        return res
-    steps, solved = [], 0
+def _run_commands(cmds: list):
+    steps, finals, solved = [], [], 0
     for k, c in enumerate(cmds, 1):
         r = _solve_one({"id": "x", "text": c["command"]})
         tag = f"Partie {k}" + (f" — {c['label']}" if c["label"] else "")
         if r["status"] == "ok":
             solved += 1
+            finals.append(r["correction"]["steps"][-1]["result_latex"])
             for j, st in enumerate(r["correction"]["steps"]):
                 steps.append({**st, "title": (f"{tag} ({c['command']}) · " if j == 0 else f"{tag} · ") + st["title"]})
         else:
+            finals.append(None)
             steps.append({"title": f"{tag} — non résolu", "result_latex": "\\text{non résolu}", "weight": 0, "is_complete": False,
                           "explanation": f"{c['command']} — {r.get('message', '')}", "rule_recalled": None, "warning": None})
+    return steps, finals, solved
+
+
+def _assist_item(item: dict, res: dict) -> dict:
+    """Énoncé non reconnu localement : l'assistant le traduit en commandes, le moteur local les résout (vérifié).
+    La traduction est faite DEUX fois, indépendamment : si les deux donnent les mêmes résultats, la traduction est recoupée ;
+    sinon l'écart est signalé."""
+    statement = res.get("statement", "")
+    try:
+        cmds = online_mod.formalize(statement)
+    except Exception:  # noqa: BLE001
+        return res
+    steps, finals, solved = _run_commands(cmds)
     if not solved:
         return res
+    agree = None
+    try:
+        cmds2 = online_mod.formalize(statement + "\n\n(Traduis en reformulant autrement les calculs si possible.)")
+        _, finals2, solved2 = _run_commands(cmds2)
+        agree = solved2 > 0 and [f for f in finals if f] == [f for f in finals2 if f]
+    except Exception:  # noqa: BLE001
+        agree = None
     corr = {"exercise_title": "Énoncé rédigé : traduit par l'assistant, calculé par le moteur local",
             "function_str": "", "subject_line": statement[:120], "score": None, "score_max": 20, "steps": steps, "figure": None}
-    steps[-1]["warning"] = steps[-1].get("warning") or ("Calculs vérifiés par le moteur local ; la traduction de l'énoncé en calculs "
-                                                          "est faite par l'assistant : contrôlez qu'elle correspond à votre énoncé.")
+    if agree is True:
+        note = "Calculs vérifiés par le moteur local. La traduction de l'énoncé a été faite deux fois, indépendamment : les deux donnent les mêmes résultats."
+    elif agree is False:
+        note = "ATTENTION : deux traductions indépendantes de l'énoncé donnent des résultats différents. Ne vous fiez pas à ces résultats sans contrôler la mise en équation."
+        steps[-1]["is_complete"] = False
+    else:
+        note = "Calculs vérifiés par le moteur local ; la traduction de l'énoncé n'a pas pu être recoupée : contrôlez qu'elle correspond à votre énoncé."
+    steps[-1]["warning"] = note
     return {"id": res["id"], "status": "ok", "solver_id": "assisted", "label": "Assistant + moteur local",
             "statement": statement, "correction": corr}
+
 
 @app.post("/api/solve-batch")
 def solve_batch(req: BatchRequest):

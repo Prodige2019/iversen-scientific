@@ -18,6 +18,7 @@
 - **Bug corrigé** : une équation en t, y, a… (ex. `90*t=450`) répondait « aucune solution » ; la lettre inconnue unique est désormais traitée comme x.
 - **Photos réelles** : prétraitement « photo » (fond normalisé, débruitage, redressement par projection, mise à l'échelle) ; sur des photos dégradées simulées (page penchée, ombre, grain, flou, JPEG) la reconnaissance passe de 51 % à 93 % des lignes. Règles OCR : ∫, lim x→+∞, e^(−x), π.
 - **Modèles Gemini** : découverte dynamique via ListModels (les noms changent ; `gemini-2.5-*` est en fin de vie) avec alias `gemini-flash-latest` en premier.
+- **Lectures douteuses signalées** : deuxième lecture OCR indépendante ; les lignes sur lesquelles les lectures divergent reçoivent le badge « lecture incertaine ». Option « Recouper avec l'assistant » : transcription par l'IA comme témoin (`/api/import-document?verify=true`). Énoncés rédigés : traduction faite deux fois, écart signalé.
 - **Non vérifié ici** : appels réels Gemini/Groq, build Android/CI, écriture manuscrite (nécessite l'assistant en ligne).
 
 ## 0. Corrections après le premier run de CI (log réel fourni par l'utilisateur)

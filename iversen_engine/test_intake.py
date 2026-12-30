@@ -268,3 +268,4 @@ def test_degraded_photo_is_still_read(tmp_path):
     im.save(p, quality=60)
     txt = reader.extract_document(p)["text"]
     assert "Résoudre 2x + 3 = 11" in txt.replace("  ", " ") and "Résoudre x + 1 = 4" in txt.replace("  ", " ")
+

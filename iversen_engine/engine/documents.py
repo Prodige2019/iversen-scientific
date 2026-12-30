@@ -218,20 +218,21 @@ def extract_document(filename: str, data: bytes) -> Dict:
         return {"kind": "pdf", **r, "warnings": warnings}
     if ext in IMAGE_EXT:
         try:
-            from ocr.reader import OcrUnavailableError, extract_all_lines
+            from ocr.reader import OcrUnavailableError, extract_all_lines_checked
         except ImportError as e:  # pragma: no cover
             raise InputError("OCR_UNAVAILABLE") from e
         with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
             tmp.write(data)
         try:
             try:
-                lines = extract_all_lines(tmp.name)
+                lines, suspect = extract_all_lines_checked(tmp.name)
             except OcrUnavailableError as e:
                 raise InputError("OCR_UNAVAILABLE") from e
         finally:
             os.unlink(tmp.name)
         warnings.append("Texte lu par reconnaissance optique : relisez les exposants, fractions et racines avant de corriger.")
-        return {"kind": "image", "lines": fix_ocr_lines(lines), "pages": 1, "needs_ocr": False, "warnings": warnings}
+        fixed = fix_ocr_lines(lines)
+        return {"kind": "image", "lines": fixed, "pages": 1, "needs_ocr": False, "warnings": warnings, "suspect": fix_ocr_lines(suspect)}
     if ext in (".doc", ".odt", ".rtf", ".pages"):
         raise InputError(f"Le format « {ext} » n'est pas pris en charge : enregistrez le document en .docx ou en PDF.")
     raise InputError(f"Format de fichier non pris en charge : « {ext} ». Formats acceptés : PDF, Word (.docx), texte, images (png, jpg, webp…).")

@@ -330,6 +330,59 @@ def extract_document(image_path: Union[str, Path]) -> Dict:
     best_text = re.sub(r"\b([fF])[XK]\)", "f(x)", best_text)
     best_text = re.sub(r"\b([FGH])(?=\s*\(\s*x\s*\))", lambda m: m.group(1).lower(), best_text)
     return {"text": fix_text(best_text), "raw": best_text, "confidence": round(max(best_conf, 0.0), 1), "variant": best_name, "lang": langs, "fractions": nfrac}
+def _norm_cmp(t: str) -> str:
+    t = t.lower().replace("−", "-").replace("–", "-").replace("—", "-").replace("·", "*").replace("×", "*").replace("÷", "/")
+    t = re.sub(r"^\s*(?:\d{1,2}|[a-z])\s*[).]\s*", "", t)               # numérotation « 2) »
+    t = re.sub(r"\*\*", "^", t)
+    return re.sub(r"[^0-9a-zà-ÿ=+<>^/*()\[\]\-]", "", t)
+
+
+def _second_opinion(image: Image.Image) -> List[str]:
+    """Deuxième lecture INDÉPENDANTE (autre prétraitement binaire, autre segmentation de page) : sert à repérer les lignes sur lesquelles
+    deux lectures divergent, donc potentiellement fausses (exposant perdu, signe lu de travers)."""
+    try:
+        vs = dict(_robust_variants(image))
+        out = []
+        for name, psm in (("robuste-binaire", 4), ("robuste-gris", 11)):
+            txt = pytesseract.image_to_string(vs[name], lang=_ocr_langs(), config=f"--psm {psm}")
+            out.extend(l for l in txt.splitlines() if l.strip())
+        from .math_fix import fix_text as _ft
+        return [_ft(l) for l in out]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def diverging_lines(lines: List[str], other: List[str]) -> List[str]:
+    """Lignes de `lines` qu'aucune ligne de `other` ne confirme (similarité < 0,9) : lectures à vérifier."""
+    import difflib
+    alt = [_norm_cmp(l) for l in other if l.strip()]
+    if not alt:
+        return []
+    bad = []
+    for l in lines:
+        n = _norm_cmp(l)
+        if len(n) < 4:
+            continue
+        if max(difflib.SequenceMatcher(None, n, a).ratio() for a in alt) < 0.97:
+            bad.append(l)
+    return bad
+
+
+def suspect_lines(lines: List[str], image: Image.Image) -> List[str]:
+    return diverging_lines(lines, _second_opinion(image))
+
+
+def extract_all_lines_checked(image_path: Union[str, Path]):
+    """(lignes, lignes_suspectes) : comme `extract_all_lines`, avec le repérage des lectures incertaines."""
+    lines = extract_all_lines(image_path)
+    try:
+        img = Image.open(image_path)
+        img.load()
+        return lines, suspect_lines(lines, img)
+    except Exception:  # noqa: BLE001
+        return lines, []
+
+
 def extract_all_lines(image_path: Union[str, Path]) -> List[str]:
     """Toutes les lignes de texte d'une page, dans l'ORDRE DE LECTURE (haut -> bas, puis gauche -> droite).
     Sert à lire une feuille entière (série d'exercices) : contrairement à `extract_line_candidates`, rien
