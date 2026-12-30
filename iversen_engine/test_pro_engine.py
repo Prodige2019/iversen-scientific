@@ -1303,6 +1303,6 @@ def test_cross_check_marks_diverging_lines(client, monkeypatch):
     monkeypatch.setattr(settings_store, "get_online_key", lambda: "AIzaFAKE")
     monkeypatch.setattr(online, "transcribe_image", lambda b64, t="image/png", transport=None: "Exercice 1\n1) Résoudre 2x + 3 = 11\n2) Résoudre x^2 + 1 = 4")
     r = client.post("/api/import-document?verify=true", files={"file": ("a.png", b.getvalue(), "image/png")}).json()
-    items = {i["text"]: i for e in r["segmentation"]["exercises"] for i in e["items"]}
-    assert items["Résoudre 2x + 3 = 11"]["uncertain"] is False
-    assert items["Résoudre x + 1 = 4"]["uncertain"] is True
+    items = {i["text"].replace(" ", ""): i for e in r["segmentation"]["exercises"] for i in e["items"]}
+    assert items["Résoudre2x+3=11"]["uncertain"] is False
+    assert items["Résoudrex+1=4"]["uncertain"] is True

@@ -267,5 +267,7 @@ def test_degraded_photo_is_still_read(tmp_path):
     p = tmp_path / "photo.jpg"
     im.save(p, quality=60)
     txt = reader.extract_document(p)["text"]
-    assert "Résoudre 2x + 3 = 11" in txt.replace("  ", " ") and "Résoudre x + 1 = 4" in txt.replace("  ", " ")
+    flat = txt.replace(" ", "")          # l'espacement dépend de la version de Tesseract
+    assert "Résoudre2x+3=11" in flat and "Résoudrex+1=4" in flat
+    assert "Résoudre x+1=4" in txt.replace("  ", " ") or "Résoudre x + 1 = 4" in txt
 
