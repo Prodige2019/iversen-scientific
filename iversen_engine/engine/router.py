@@ -260,8 +260,12 @@ def _rename_unknown(raw: str) -> str:
     traite la lettre comme un paramètre et répond « aucune solution » (réponse fausse et silencieuse)."""
     if not re.search(r"[=<>≤≥]", raw) or re.search(r"[a-zA-Z]\s*\(\s*[a-z]\s*\)\s*=|[a-zA-Z]_|\b[uvw]\s*\(\s*n", raw):
         return raw
+    if re.search(r"(?<![A-Za-z])i(?![A-Za-z])|\di(?![A-Za-z])|module|argument|conjugu", raw, re.I):
+        return raw
+    if re.search(r"[A-Za-z]\s*['′’\"]|d[a-z]/d[a-z]|→|->|[A-Z][a-z]?\d|\+\s*[A-Z]|[A-Z]\s*\+", raw):
+        return raw                                              # équation différentielle, réaction chimique
     body = re.sub(r"[A-Za-zÀ-ÿ]{2,}", " ", raw)                # mots et noms de fonctions
-    letters = set(re.findall(r"(?<![A-Za-z])[a-df-hj-zA-Z](?![A-Za-z])", body)) - {"e", "E"}
+    letters = set(re.findall(r"(?<![A-Za-z])[a-df-hj-y](?![A-Za-z])", body))
     if "x" in letters or "X" in letters or len(letters) != 1:
         return raw
     v = letters.pop()

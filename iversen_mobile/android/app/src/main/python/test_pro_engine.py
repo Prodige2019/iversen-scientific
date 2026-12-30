@@ -1240,3 +1240,25 @@ def test_online_config_endpoint(client, monkeypatch, tmp_path):
     assert r.status_code == 200 and r.json()["provider"] == "groq"
     assert client.post("/api/online-config", json={"provider": "nope"}).status_code == 400
     assert client.post("/api/online-config", json={"provider": "openai", "base_url": "http://insecure"}).status_code == 400
+
+
+def test_unrecognized_statement_is_formalized_then_solved_locally(client, monkeypatch):
+    import json as _json
+    import settings_store
+    from engine import online
+    monkeypatch.setattr(settings_store, "get_online_key", lambda: "AIzaFAKE")
+    reply = _json.dumps({"problems": [{"label": "temps", "command": "Résoudre 90*t=450"}]})
+    monkeypatch.setattr(online, "default_transport", lambda payload, key, timeout=60: {"content": [{"type": "text", "text": reply}]})
+    out = client.post("/api/solve-batch", json={"items": [{"id": "a", "text": "Un vélo roule, combien de temps met-il pour une sortie mystère ?"}]}).json()
+    r = out["results"][0]
+    assert r["status"] == "ok" and r["solver_id"] == "assisted"
+    assert "5" in r["correction"]["steps"][-1]["result_latex"]
+
+
+def test_ai_import_transcribes_then_segments(client, monkeypatch):
+    import settings_store
+    from engine import online
+    monkeypatch.setattr(settings_store, "get_online_key", lambda: "AIzaFAKE")
+    monkeypatch.setattr(online, "transcribe_image", lambda b64, t="image/png", transport=None: "Exercice 1\n1) x^2-5x+6=0\n2) 2x+3=11")
+    r = client.post("/api/import-document-ai", files={"file": ("a.jpg", b"\xff\xd8fake", "image/jpeg")})
+    assert r.status_code == 200 and r.json()["segmentation"]["stats"]["recognized"] == 2

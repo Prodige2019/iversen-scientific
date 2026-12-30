@@ -252,3 +252,37 @@ def transcribe_image(image_b64: str, image_type: str = "image/png", transport: O
     if not text:
         raise InputError("L'assistant n'a rien lu sur cette image.")
     return text[:8000]
+
+
+SYSTEM_FORMALIZE = (
+    "Tu transformes un énoncé de mathématiques, physique ou chimie (rédigé, en plusieurs étapes) en une LISTE de sous-problèmes "
+    "que le moteur de calcul local sait résoudre. Ne résous RIEN toi-même. Chaque sous-problème est une commande courte et "
+    "autonome en français, avec des formules en texte linéaire, par exemple : « Résoudre x^2-5x+6=0 », « Dériver x*exp(-x) », "
+    "« Calculer int(x^2,x,0,1) », « Résoudre 90*t=450 », « Calculer 0.5*1200*20^2 ». Remplace les inconnues par leurs "
+    "valeurs numériques quand l'énoncé les donne ; pour une mise en équation, écris l'équation. Les sous-problèmes sont dans "
+    "l'ordre de résolution. Réponds UNIQUEMENT par du JSON : {\"problems\":[{\"label\":\"...\",\"command\":\"...\"}]}."
+)
+
+
+def formalize(statement: str, transport: Optional[Callable] = None) -> list:
+    """Énoncé rédigé -> liste de commandes {label, command}. L'assistant ne fait QUE traduire ; chaque commande est ensuite
+    résolue (et donc vérifiée) par le moteur local."""
+    key = settings_store.get_online_key()
+    if not key:
+        raise InputError("Mode en ligne non configuré : ajoutez votre clé dans Réglages.")
+    statement = (statement or "").strip()
+    if not statement:
+        raise InputError("Énoncé vide.")
+    payload = {"model": MODEL, "max_tokens": 1500, "system": SYSTEM_FORMALIZE,
+               "messages": [{"role": "user", "content": statement[:4000]}]}
+    data = (transport or default_transport)(payload, key)
+    text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+    obj = _extract_json(text)
+    out = []
+    for p in (obj.get("problems") or [])[:8]:
+        cmd = str((p or {}).get("command", "")).strip()
+        if cmd:
+            out.append({"label": str(p.get("label", ""))[:80], "command": cmd[:400]})
+    if not out:
+        raise InputError("L'assistant n'a pas su traduire cet énoncé en calculs.")
+    return out

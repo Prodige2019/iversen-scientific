@@ -535,6 +535,7 @@
     <input type="file" id="docFile" accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp,.bmp,image/*,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" style="display:none" onchange="onDocFile(event)">
   </div>
   <div class="input-card" id="manualBox" style="display:none;"><textarea id="manualText" spellcheck="false" placeholder="Collez ici le texte de la série…"></textarea><button class="btn btn-primary" onclick="analyzeManual()">Analyser les exercices</button></div>
+  <label class="hint-line" style="display:flex;gap:8px;align-items:center;margin:8px 0;"><input type="checkbox" id="hwMode"> Écriture manuscrite / photo difficile (assistant en ligne, clé gratuite dans Réglages)</label>
   <div id="dropZone" class="drop-zone">Glissez-déposez ici un PDF, un document Word (.docx), un fichier texte ou une image</div>
   <div id="scanStatus" class="hint-line" style="display:none;"></div>
   <div id="seriesPanel" style="display:none;"></div>
@@ -2373,10 +2374,26 @@ async function handleFile(f){
   if(/^image\//.test(f.type) || /\.(png|jpe?g|webp|bmp|tiff?|gif)$/i.test(f.name)){ const url=URL.createObjectURL(f), img=new Image(); img.onload=()=>{openCrop(img);URL.revokeObjectURL(url);}; img.onerror=()=>setScanStatus('Image illisible.',true); img.src=url; return; }
   await importBlob(f, f.name);
 }
+async function onlineReady(){ try{ const r=await fetch(API+'/api/online-status'); const d=await r.json(); return !!d.configured; }catch(e){ return false; } }
+async function postImport(url, blob, name){ const fd=new FormData(); fd.append('file',blob,name); const r=await fetch(API+url,{method:'POST',body:fd}); let d={}; try{ d=await r.json(); }catch(e){} return {r,d}; }
 async function importBlob(blob, name){
-  setScanStatus('Lecture du document…'); const fd=new FormData(); fd.append('file',blob,name);
-  try{ const r=await fetch(API+'/api/import-document',{method:'POST',body:fd}); const d=await r.json();
-    if(!r.ok){ setScanStatus(d.detail||'Lecture impossible.',true); if(r.status===503) toggleManual(true); return; } setScanStatus(''); showSeries(d);
+  const isImg=/^image\//.test(blob.type||'')||/\.(png|jpe?g|webp|bmp|tiff?|gif)$/i.test(name||'');
+  const hw=isImg&&document.getElementById('hwMode')&&document.getElementById('hwMode').checked;
+  setScanStatus(hw?"Lecture par l'assistant (manuscrit)…":'Lecture du document…');
+  try{
+    if(hw){ const a=await postImport('/api/import-document-ai',blob,name);
+      if(a.r.ok){ setScanStatus(''); showSeries(a.d); return; }
+      setScanStatus((a.d.detail||'Lecture par l\'assistant impossible.')+' Lecture locale…',true); }
+    const o=await postImport('/api/import-document',blob,name);
+    if(!o.r.ok){ setScanStatus(o.d.detail||'Lecture impossible.',true); if(o.r.status===503) toggleManual(true); return; }
+    const weak=isImg&&o.d.segmentation&&o.d.segmentation.stats&&!o.d.segmentation.stats.recognized;
+    if(weak&&!hw&&await onlineReady()){
+      setScanStatus("Lecture locale insuffisante : l'assistant relit l'image…");
+      const a=await postImport('/api/import-document-ai',blob,name);
+      if(a.r.ok&&a.d.segmentation&&a.d.segmentation.stats.items){ setScanStatus(''); showSeries(a.d); return; }
+    }
+    setScanStatus(weak?"Peu d'exercices reconnus : activez « Écriture manuscrite » avec une clé gratuite (Réglages), ou recadrez.":'');
+    showSeries(o.d);
   }catch(e){ setScanStatus('Impossible de joindre le moteur local.',true); }
 }
 window.onNativeImport = function(d){ if(!d||d.cancelled){setScanStatus('');return;} if(d.error){setScanStatus(d.error,true);return;} setScanStatus(''); showSeries(d); };

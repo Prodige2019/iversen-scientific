@@ -13,6 +13,9 @@
 - **Détection des exercices** : `quick_solve` essaie plusieurs routes (compréhension d'énoncé, intentions, ancien classifieur) ; couche `intents`, `smart_input` (LaTeX, `sin²x`, numérotation, « sur [a ; b] », « dans ℂ »), `domain_guard`, formes « … dérivée », « x∈ℝ, … », « f(x)=… ; calculer f′(x) ». Audit 95/95 (72/95 avant), banque 76/76.
 - **Physique en texte libre** (`pro_phys_text`) : ~30 lois (v=d/t, F=ma, Ec, Ep, W, P, Ohm, p=F/S, ρ, n=m/M…), conversion SI ; les problèmes à plusieurs étapes sont refusés (`NotRecognized`) plutôt que devinés.
 - **OCR** : fractions empilées (même imbriquées), racines dessinées (avec indice), exposants, corrections de symboles ; utilisé aussi par l'import d'image (`/api/import-document`).
+- **Énoncés rédigés / multi-étapes** : si une clé est enregistrée, l'assistant TRADUIT l'énoncé en commandes (`online.formalize`) et le moteur local les résout (`solver_id=assisted`, chaque calcul est vérifié ; la traduction reste à contrôler). Automatique dans `/api/solve-batch`.
+- **Manuscrit** : `/api/import-document-ai` (l'assistant transcrit, le moteur segmente et corrige). Case « Écriture manuscrite » dans l'onglet photo ; repli automatique si la lecture locale ne reconnaît rien et qu'une clé existe.
+- **Bug corrigé** : une équation en t, y, a… (ex. `90*t=450`) répondait « aucune solution » ; la lettre inconnue unique est désormais traitée comme x.
 - **Non vérifié ici** : appels réels Gemini/Groq, build Android/CI, écriture manuscrite (nécessite l'assistant en ligne).
 
 ## 0. Corrections après le premier run de CI (log réel fourni par l'utilisateur)

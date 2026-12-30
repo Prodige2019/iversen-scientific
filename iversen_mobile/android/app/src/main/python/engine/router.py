@@ -187,7 +187,7 @@ def classify(text: str) -> Tuple[str, Dict[str, str]]:
     raw0 = (text or "").strip()
     if not raw0:
         raise InputError("Saisissez un exercice ou une commande.")
-    raw = _reshape(smart_input.strip_numbering(smart_input.prepare(raw0)))
+    raw = _rename_unknown(_reshape(smart_input.strip_numbering(smart_input.prepare(raw0))))
     raw, interval = smart_input.split_interval(raw)
     in_complex = False
     md = re.search(r"\s*[,;]?\s*(?:dans|sur|in)\s*(ℂ|C|ℝ|R)\b\s*\.?\s*$", raw)
@@ -255,12 +255,30 @@ def _reshape(raw: str) -> str:
     return raw
 
 
+def _rename_unknown(raw: str) -> str:
+    """Équation/inéquation en t, y, a… (une seule lettre inconnue autre que x) : on la renomme x, sinon le moteur
+    traite la lettre comme un paramètre et répond « aucune solution » (réponse fausse et silencieuse)."""
+    if not re.search(r"[=<>≤≥]", raw) or re.search(r"[a-zA-Z]\s*\(\s*[a-z]\s*\)\s*=|[a-zA-Z]_|\b[uvw]\s*\(\s*n", raw):
+        return raw
+    if re.search(r"(?<![A-Za-z])i(?![A-Za-z])|\di(?![A-Za-z])|module|argument|conjugu", raw, re.I):
+        return raw
+    if re.search(r"[A-Za-z]\s*['′’\"]|d[a-z]/d[a-z]|→|->|[A-Z][a-z]?\d|\+\s*[A-Z]|[A-Z]\s*\+", raw):
+        return raw                                              # équation différentielle, réaction chimique
+    body = re.sub(r"[A-Za-zÀ-ÿ]{2,}", " ", raw)                # mots et noms de fonctions
+    letters = set(re.findall(r"(?<![A-Za-z])[a-df-hj-y](?![A-Za-z])", body))
+    if "x" in letters or "X" in letters or len(letters) != 1:
+        return raw
+    v = letters.pop()
+    out = re.sub(rf"(?<![A-Za-z]){v}(?![A-Za-z])", "x", raw)
+    return out
+
+
 def _prepare_head(text: str):
     """Nettoyage de saisie commun à toutes les routes : LaTeX/crochets/sin²x, numérotation, « sur [a ; b] », « dans ℂ »."""
     raw0 = (text or "").strip()
     if not raw0:
         raise InputError("Saisissez un exercice ou une commande.")
-    raw = _reshape(smart_input.strip_numbering(smart_input.prepare(raw0)))
+    raw = _rename_unknown(_reshape(smart_input.strip_numbering(smart_input.prepare(raw0))))
     raw, interval = smart_input.split_interval(raw)
     in_complex = False
     md = re.search(r"\s*[,;]?\s*(?:dans|sur|in)\s*(ℂ|C|ℝ|R)\b\s*\.?\s*$", raw)
@@ -301,7 +319,7 @@ def _routes(text: str):
         seen.add(key)
         return ("OK", _post(sid, params, interval, in_complex))
 
-    stripped = smart_input.strip_numbering(raw0)
+    stripped = _rename_unknown(smart_input.strip_numbering(raw0))
     order = [(classify_full, stripped), (intents.classify_new, raw), (classify_full, raw), (_classify_legacy, raw)]
     if "simplifi" in intents.ascii_lower(raw) and intents.has_variable(raw):
         order.insert(0, (intents.classify_new, raw))      # simplification avec domaine (ln x + ln x² − 3 ln x = 0 sur ]0 ; +∞[)

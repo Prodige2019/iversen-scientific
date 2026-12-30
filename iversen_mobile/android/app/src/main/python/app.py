@@ -1171,6 +1171,36 @@ def _solve_one(item: dict) -> dict:
         return {"id": iid, "status": "error", "statement": statement, "message": "Erreur inattendue sur cet exercice."}
 
 
+
+def _assist_item(item: dict, res: dict) -> dict:
+    """Énoncé non reconnu localement : l'assistant le traduit en commandes, le moteur local les résout (vérifié)."""
+    statement = res.get("statement", "")
+    try:
+        cmds = online_mod.formalize(statement)
+    except InputError:
+        return res
+    except Exception:  # noqa: BLE001
+        return res
+    steps, solved = [], 0
+    for k, c in enumerate(cmds, 1):
+        r = _solve_one({"id": "x", "text": c["command"]})
+        tag = f"Partie {k}" + (f" — {c['label']}" if c["label"] else "")
+        if r["status"] == "ok":
+            solved += 1
+            for j, st in enumerate(r["correction"]["steps"]):
+                steps.append({**st, "title": (f"{tag} ({c['command']}) · " if j == 0 else f"{tag} · ") + st["title"]})
+        else:
+            steps.append({"title": f"{tag} — non résolu", "result_latex": "\\text{non résolu}", "weight": 0, "is_complete": False,
+                          "explanation": f"{c['command']} — {r.get('message', '')}", "rule_recalled": None, "warning": None})
+    if not solved:
+        return res
+    corr = {"exercise_title": "Énoncé rédigé : traduit par l'assistant, calculé par le moteur local",
+            "function_str": "", "subject_line": statement[:120], "score": None, "score_max": 20, "steps": steps, "figure": None}
+    steps[-1]["warning"] = steps[-1].get("warning") or ("Calculs vérifiés par le moteur local ; la traduction de l'énoncé en calculs "
+                                                          "est faite par l'assistant : contrôlez qu'elle correspond à votre énoncé.")
+    return {"id": res["id"], "status": "ok", "solver_id": "assisted", "label": "Assistant + moteur local",
+            "statement": statement, "correction": corr}
+
 @app.post("/api/solve-batch")
 def solve_batch(req: BatchRequest):
     """Corrige plusieurs exercices ; chaque exercice est isolé : un échec n'empêche jamais les autres."""
@@ -1185,6 +1215,8 @@ def solve_batch(req: BatchRequest):
     workers = 2 if _IS_ANDROID else 3
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(_solve_one, items))
+    if settings_store.get_online_key():
+        results = [_assist_item(it, r) if r["status"] == "unrecognized" else r for it, r in zip(items, results)]
     summary = {k: sum(1 for r in results if r["status"] == k) for k in ("ok", "unrecognized", "error", "timeout")}
     return {"results": results, "summary": summary}
 
@@ -1601,4 +1633,24 @@ def clear_history():
 # dans l'ordre de déclaration). Grâce à ça, une seule commande (`uvicorn app:app`)
 # suffit : ouvrir http://localhost:8000 sert directement le frontend.
 _frontend_dir = Path(__file__).parent / "frontend"
+@app.post("/api/import-document-ai")
+async def import_document_ai(file: UploadFile = File(...)):
+    """Manuscrit / photo difficile : l'assistant transcrit, puis le même découpage et la même correction locale que
+    pour un document imprimé."""
+    import base64
+    content = await file.read()
+    if len(content) > online_mod.MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image trop volumineuse (5 Mo maximum pour le mode en ligne).")
+    try:
+        text = online_mod.transcribe_image(base64.b64encode(content).decode("ascii"), file.content_type or "image/jpeg")
+    except InputError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    from starlette.concurrency import run_in_threadpool
+    seg = await run_in_threadpool(lambda: run_isolated(_task_segment, text.splitlines(), False))
+    return {"extraction": {"kind": "image", "pages": 1, "needs_ocr": False, "n_lines": len(text.splitlines()),
+                           "warnings": ["Texte transcrit par l'assistant (écriture manuscrite comprise) : relisez avant de corriger."]},
+            "segmentation": seg, "text": text}
+
+
 app.mount("/", StaticFiles(directory=str(_frontend_dir), html=True), name="frontend")
+
