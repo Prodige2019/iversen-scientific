@@ -31,7 +31,9 @@ UNVERIFIED = "Réponse de l'assistant en ligne — non vérifiée par le moteur 
 
 # Fournisseurs. Par défaut : Google Gemini, GRATUIT sans carte bancaire (clé sur https://aistudio.google.com/apikey).
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-GEMINI_MODELS = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
+GEMINI_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]  # repli statique
+GEMINI_LIST_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200"
+_gemini_cache: dict = {}
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODELS = ["qwen/qwen3.8-27b"]
 PROVIDER_LABELS = {"gemini": "Google Gemini (gratuit)", "groq": "Groq (gratuit)", "openai": "Compatible OpenAI (URL personnalisée)",
@@ -84,6 +86,35 @@ def _blocks(payload: dict):
     return payload.get("system", ""), text, imgs
 
 
+def _gemini_candidates(key: str, timeout: float = 15.0) -> list:
+    """Modèles Flash réellement disponibles pour cette clé (ListModels), du plus récent au plus ancien ; les noms de
+    modèles changent souvent, on ne se fie donc pas à une liste figée. Repli : liste statique."""
+    if key in _gemini_cache:
+        return _gemini_cache[key]
+    names: list = []
+    try:
+        req = urllib.request.Request(GEMINI_LIST_URL, headers={"x-goog-api-key": key})
+        with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
+            data = json.loads(r.read().decode("utf-8"))
+        scored = []
+        for m in data.get("models", []):
+            n = str(m.get("name", "")).replace("models/", "")
+            if "generateContent" not in (m.get("supportedGenerationMethods") or []):
+                continue
+            if "flash" not in n or re.search(r"image|tts|live|audio|embed|thinking|robotics|computer|exp", n):
+                continue
+            v = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+            ver = float(v.group(1)) if v else 0.0
+            scored.append((0 if "preview" not in n else 1, 1 if "lite" in n else 0, -ver, n))
+        names = [n for *_, n in sorted(scored)]
+    except Exception:  # noqa: BLE001 - réseau, clé, format : on retombe sur la liste statique
+        names = []
+    out = list(dict.fromkeys(GEMINI_MODELS[:2] + names[:6] + GEMINI_MODELS[2:]))
+    if names:
+        _gemini_cache[key] = out
+    return out
+
+
 def _call_gemini(payload: dict, key: str, model: str, timeout: float) -> dict:
     system, text, imgs = _blocks(payload)
     parts = [{"inlineData": {"mimeType": m, "data": d}} for m, d in imgs] + [{"text": text}]
@@ -124,13 +155,13 @@ def default_transport(payload: dict, key: str, timeout: float = 60.0) -> dict:
         if provider == "anthropic":
             return _call_anthropic(payload, key, timeout)
         if provider == "gemini":
-            models = [cfg["model"]] if cfg["model"] else list(GEMINI_MODELS)
+            models = [cfg["model"]] if cfg["model"] else _gemini_candidates(key)
             last: Optional[urllib.error.HTTPError] = None
             for m in models:
                 try:
                     return _call_gemini(payload, key, m, timeout)
                 except urllib.error.HTTPError as e:
-                    if e.code in (404, 429, 503) and m != models[-1]:
+                    if e.code in (404, 429, 500, 503) and m != models[-1]:
                         last = e
                         continue
                     raise
@@ -141,7 +172,12 @@ def default_transport(payload: dict, key: str, timeout: float = 60.0) -> dict:
             raise InputError("Indiquez le nom du modèle dans les réglages du mode en ligne.")
         return _call_openai_compat(payload, key, model, url, timeout)
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403) or (e.code == 400 and provider == "gemini"):
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "ignore").lower()
+        except Exception:  # noqa: BLE001
+            pass
+        if e.code in (401, 403) or (e.code == 400 and provider == "gemini" and ("api key" in detail or not detail)):
             raise InputError("Clé du mode en ligne refusée. Vérifiez-la dans les réglages.")
         if e.code == 429:
             raise InputError("Quota gratuit atteint pour le moment. Réessayez dans quelques minutes (ou demain).")

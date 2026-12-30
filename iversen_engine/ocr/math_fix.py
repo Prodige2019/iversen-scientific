@@ -25,6 +25,10 @@ def fix_line(line: str) -> str:
     # exposant perdu : « x*2 », « x 2 », « x"2 » après une variable isolée => x^2 (en saisie manuelle on écrit 2x, pas x*2)
     s = re.sub(r"(?<![A-Za-z0-9])([a-zA-Z])\s*(?:\*|\"|'|`)\s*([2-9])(?![\d.])", r"\1^\2", s)
     s = re.sub(r"\s{2,}", " ", s).strip()
+    s = re.sub(r"(?<![A-Za-zÀ-ÿ])[fFJ](?=\s+de\s+-?\d+\s+[àa]\s+-?\d+\s+de\b)", "∫", s)          # « f de 0 à 1 de x² dx »
+    s = re.sub(r"\b(lim\s*[a-z])\s*(?:>|-+>?|=)\s*([+-]?\s*(?:0{2}|oo|co|OO|00|∞|\d+))", lambda m: m.group(1) + "→" + re.sub(r"(?:0{2}|oo|co|OO)$|(?<=\+)0$", "∞", m.group(2).replace(" ", "")), s)
+    s = re.sub(r"(?<![A-Za-z])e\s*\*\s*\(\s*([-+]?[^)]*)\)", r"e^(\1)", s)                       # e*(-x) -> e^(-x)
+    s = re.sub(r"(?<=[;,]\s)(\d*)\s*[nmrπ]\s*(?=[\]\[)])", lambda m: (m.group(1) or "") + "π", s) if re.search(r"[\[(][^\]\[)]*;", s) else s
     # parenthèses : « ( » mal lu « { » ou « [ » seulement si déséquilibre évident
     if s.count("(") != s.count(")") and (("{" in s or "}" in s) and s.count("{") + s.count("(") == s.count("}") + s.count(")")):
         s = s.replace("{", "(").replace("}", ")")

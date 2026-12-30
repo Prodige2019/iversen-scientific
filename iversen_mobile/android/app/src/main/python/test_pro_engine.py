@@ -1262,3 +1262,29 @@ def test_ai_import_transcribes_then_segments(client, monkeypatch):
     monkeypatch.setattr(online, "transcribe_image", lambda b64, t="image/png", transport=None: "Exercice 1\n1) x^2-5x+6=0\n2) 2x+3=11")
     r = client.post("/api/import-document-ai", files={"file": ("a.jpg", b"\xff\xd8fake", "image/jpeg")})
     assert r.status_code == 200 and r.json()["segmentation"]["stats"]["recognized"] == 2
+
+
+def test_gemini_models_are_discovered_from_the_account(monkeypatch, tmp_path):
+    import io, json as _json, settings_store
+    monkeypatch.setattr(settings_store, "_cached", tmp_path)
+    for v in ("IVERSEN_ONLINE_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    online._gemini_cache.clear()
+    gm = ["generateContent"]
+    listing = {"models": [
+        {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": gm},
+        {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": gm},
+        {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": gm},
+        {"name": "models/gemini-3.8-flash-image", "supportedGenerationMethods": gm},
+        {"name": "models/text-embedding-9", "supportedGenerationMethods": ["embedContent"]}]}
+
+    class R(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    monkeypatch.setattr(online.urllib.request, "urlopen", lambda req, timeout=0: R(_json.dumps(listing).encode()))
+    c = online._gemini_candidates("AIzaSyKEYKEYKEYKEYKEY")
+    assert c[:2] == ["gemini-flash-latest", "gemini-flash-lite-latest"]
+    assert c.index("gemini-3.8-flash") < c.index("gemini-2.5-flash") and "gemini-3.8-flash-image" not in c

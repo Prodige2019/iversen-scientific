@@ -248,3 +248,23 @@ def test_structures_2d_nested_root_exponent(tmp_path):
     assert "x^2-5x+6=0" in t
     assert "sqrt(x+3)=x-3" in t
     assert "(1)/(1+(1)/(2))" in t
+
+
+def test_degraded_photo_is_still_read(tmp_path):
+    """Page penchée, ombre, grain, flou léger, JPEG : le prétraitement « photo » doit rendre les lignes lisibles."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont, ImageFilter
+    from ocr import reader
+    font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 30)
+    im = Image.new("RGB", (1400, 420), (244, 242, 236))
+    d = ImageDraw.Draw(im)
+    for i, t in enumerate(["Exercice 1", "1) Résoudre 2x + 3 = 11", "2) Calculer 5 + 7", "3) Résoudre x + 1 = 4"]):
+        d.text((60, 40 + i * 70), t, font=font, fill=(30, 30, 35))
+    im = im.rotate(2.5, expand=True, fillcolor=(244, 242, 236))
+    rng = np.random.default_rng(3)
+    a = np.asarray(im).astype(float) * np.linspace(0.75, 1, im.width)[None, :, None] + rng.normal(0, 8, (im.height, im.width, 3))
+    im = Image.fromarray(np.clip(a, 0, 255).astype("uint8")).filter(ImageFilter.GaussianBlur(0.8))
+    p = tmp_path / "photo.jpg"
+    im.save(p, quality=60)
+    txt = reader.extract_document(p)["text"]
+    assert "Résoudre 2x + 3 = 11" in txt.replace("  ", " ") and "Résoudre x + 1 = 4" in txt.replace("  ", " ")

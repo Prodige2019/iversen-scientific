@@ -215,6 +215,53 @@ def _avg_conf(data: dict) -> float:
     return sum(confs) / len(confs) if confs else 0.0
 
 
+def _projection_angle(binary: np.ndarray) -> float:
+    """Angle de rotation (±8°) qui rend les lignes de texte horizontales : on maximise la variance du profil de
+    projection des lignes (méthode robuste au bruit et aux ombres, contrairement à minAreaRect)."""
+    h, w = binary.shape
+    sc = 700.0 / max(h, w)
+    small = cv2.resize(binary, (max(int(w * sc), 1), max(int(h * sc), 1)), interpolation=cv2.INTER_AREA) if sc < 1 else binary
+    sh, sw = small.shape
+    best, best_a = -1.0, 0.0
+    for a in np.arange(-8.0, 8.01, 0.5):
+        m = cv2.getRotationMatrix2D((sw / 2, sh / 2), a, 1.0)
+        r = cv2.warpAffine(small, m, (sw, sh), flags=cv2.INTER_LINEAR, borderValue=0)
+        v = float(np.var(r.sum(axis=1)))
+        if v > best:
+            best, best_a = v, float(a)
+    # affinage autour du meilleur angle
+    for a in np.arange(best_a - 0.4, best_a + 0.41, 0.1):
+        m = cv2.getRotationMatrix2D((sw / 2, sh / 2), a, 1.0)
+        r = cv2.warpAffine(small, m, (sw, sh), flags=cv2.INTER_LINEAR, borderValue=0)
+        v = float(np.var(r.sum(axis=1)))
+        if v > best:
+            best, best_a = v, float(a)
+    return best_a
+
+
+def _robust_variants(image: Image.Image) -> list:
+    """Photos réelles (ombres, grain, flou léger, page penchée) : normalisation du fond, débruitage, redressement par
+    projection, mise à l'échelle, puis deux sorties (niveaux de gris normalisés et binaire)."""
+    rgb = np.array(image.convert("RGB"))
+    rgb = _remove_grid_lines(rgb)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    k = max(31, (min(h, w) // 15) | 1)
+    bg = cv2.medianBlur(cv2.dilate(gray, np.ones((7, 7), np.uint8)), k if k % 2 else k + 1)
+    norm = cv2.divide(gray, bg, scale=255)
+    norm = cv2.fastNlMeansDenoising(norm, None, h=12, templateWindowSize=7, searchWindowSize=21)
+    _, ink = cv2.threshold(255 - norm, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    angle = _projection_angle(ink)
+    if abs(angle) >= 0.2:
+        m = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+        norm = cv2.warpAffine(norm, m, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=255)
+    if w < 1600 or w > 2800:
+        r = 2000.0 / w
+        norm = cv2.resize(norm, (int(w * r), int(h * r)), interpolation=cv2.INTER_CUBIC if r > 1 else cv2.INTER_AREA)
+    _, binary = cv2.threshold(norm, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    return [("robuste-gris", Image.fromarray(norm)), ("robuste-binaire", Image.fromarray(binary))]
+
+
 def extract_document(image_path: Union[str, Path]) -> Dict:
     """Lecture d'une page ENTIÈRE (plusieurs exercices) : retourne le texte multi-lignes dans l'ordre de lecture.
 
@@ -227,41 +274,57 @@ def extract_document(image_path: Union[str, Path]) -> Dict:
     image = Image.open(image_path)
     image.load()
     langs = _ocr_langs()
-    nfrac = 0
-    try:
-        from .fractions import flatten_fractions, merge_words
-        image, found = flatten_fractions(image, "eng")      # fractions empilées -> repères « ZQk »
-        nfrac = len(found)
-    except Exception:  # noqa: BLE001
-        nfrac, found = 0, []
-    variants = []
-    if not found:
+    def _read(image):
+        nfrac = 0
         try:
-            variants.append(("adaptatif", _preprocess(image)))
+            from .fractions import flatten_fractions, merge_words
+            image, found = flatten_fractions(image, "eng")      # fractions empilées -> repères « ZQk »
+            nfrac = len(found)
         except Exception:  # noqa: BLE001
-            pass
-    g = image.convert("L")
-    scale = 1.0
-    if g.width < 1200:
-        scale = 1200 / g.width
-        g = g.resize((1200, int(g.height * scale)), Image.LANCZOS)
-    variants.append(("gris", g))
-    best_text, best_conf, best_name = "", -1.0, ""
-    for name, img in variants:
-        sc = scale if name == "gris" else 1.0
-        for psm in (6, 4):
+            nfrac, found = 0, []
+        variants = []
+        if not found:
             try:
-                data = pytesseract.image_to_data(img, lang=langs, config=f"--psm {psm}", output_type=pytesseract.Output.DICT)
+                variants.append(("adaptatif", _preprocess(image)))
             except Exception:  # noqa: BLE001
-                continue
-            words = merge_words(data, found, sc) if found else [(data["block_num"][i], data["par_num"][i], data["line_num"][i], data["text"][i]) for i in range(len(data["text"])) if str(data["text"][i]).strip()]
-            lines: Dict[tuple, List[str]] = {}
-            for b_, p_, l, w in words:
-                lines.setdefault((b_, p_, l), []).append(w)
-            text = "\n".join(" ".join(v) for v in lines.values())
-            conf = _avg_conf(data) * (1 + min(len(text), 400) / 4000)
-            if conf > best_conf and text.strip():
-                best_text, best_conf, best_name = text, conf, f"{name}/psm{psm}"
+                pass
+        g = image.convert("L")
+        scale = 1.0
+        if g.width < 1200:
+            scale = 1200 / g.width
+            g = g.resize((1200, int(g.height * scale)), Image.LANCZOS)
+        variants.append(("gris", g))
+        best_text, best_conf, best_name = "", -1.0, ""
+        for name, img in variants:
+            sc = scale if name == "gris" else 1.0
+            for psm in (6, 4):
+                try:
+                    data = pytesseract.image_to_data(img, lang=langs, config=f"--psm {psm}", output_type=pytesseract.Output.DICT)
+                except Exception:  # noqa: BLE001
+                    continue
+                words = merge_words(data, found, sc) if found else [(data["block_num"][i], data["par_num"][i], data["line_num"][i], data["text"][i]) for i in range(len(data["text"])) if str(data["text"][i]).strip()]
+                lines: Dict[tuple, List[str]] = {}
+                for b_, p_, l, w in words:
+                    lines.setdefault((b_, p_, l), []).append(w)
+                text = "\n".join(" ".join(v) for v in lines.values())
+                conf = _avg_conf(data) * (1 + min(len(text), 400) / 4000)
+                if conf > best_conf and text.strip():
+                    best_text, best_conf, best_name = text, conf, f"{name}/psm{psm}"
+        return best_text, best_conf, best_name, nfrac
+
+    sources = []
+    try:                                     # photo : fond normalisé, débruitée, redressée (les fractions sont cherchées sur CETTE image)
+        sources.append(("", _robust_variants(image)[0][1].convert("RGB")))
+    except Exception:  # noqa: BLE001
+        pass
+    sources.append(("", image))
+    best_text, best_conf, best_name, nfrac = "", -1.0, "", 0
+    for k, (_, src) in enumerate(sources):
+        t, c, n, nf = _read(src)
+        if c > best_conf:
+            best_text, best_conf, best_name, nfrac = t, c, ("photo/" if k == 0 and len(sources) > 1 else "") + n, nf
+        if best_conf >= 60:                  # lecture nette : inutile d'essayer l'image brute
+            break
     best_text = re.sub(r"\bX\b", "x", best_text)
     best_text = re.sub(r"(?<=[\d)])X\b", "x", best_text)
     best_text = re.sub(r"\b([fF])[XK]\)", "f(x)", best_text)
