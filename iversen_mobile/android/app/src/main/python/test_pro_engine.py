@@ -1306,3 +1306,51 @@ def test_cross_check_marks_diverging_lines(client, monkeypatch):
     items = {i["text"].replace(" ", ""): i for e in r["segmentation"]["exercises"] for i in e["items"]}
     assert items["Résoudre2x+3=11"]["uncertain"] is False
     assert items["Résoudrex+1=4"]["uncertain"] is True
+
+
+def test_unsolved_item_falls_back_to_assistant_answer(client, monkeypatch):
+    import settings_store, app as appmod
+    from engine import online
+    from engine.models import Correction, Step
+    appmod._ASSIST_STATE.clear()
+    monkeypatch.setattr(settings_store, "get_online_key", lambda: "AIzaFAKE")
+    monkeypatch.setattr(online, "formalize", lambda *a, **k: (_ for _ in ()).throw(online.InputError("traduction impossible")))
+    monkeypatch.setattr(online, "ask_online", lambda problem, **k: Correction("IA", "", [Step(title="Réponse", result_latex="42", explanation="42")]))
+    r = client.post("/api/solve-batch", json={"items": [{"id": "a", "text": "Un casse-tête sans formule reconnaissable ?"}]}).json()["results"][0]
+    assert r["status"] == "ok" and r["solver_id"] == "assistant_ai" and "non vérifiée" in r["label"].lower()
+
+
+def test_assistant_down_is_reported_once_and_fast(client, monkeypatch):
+    import settings_store, app as appmod
+    from engine import online
+    appmod._ASSIST_STATE.clear()
+    calls = []
+    monkeypatch.setattr(settings_store, "get_online_key", lambda: "AIzaFAKE")
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise online.InputError("Quota gratuit atteint : réessayez plus tard.")
+    monkeypatch.setattr(online, "formalize", boom)
+    out = client.post("/api/solve-batch", json={"items": [{"id": str(i), "text": f"Un casse-tête inconnu numéro {i} ?"} for i in range(3)]}).json()["results"]
+    assert all(r["status"] == "unrecognized" and "Quota gratuit" in r["message"] for r in out)
+    assert len(calls) <= 4          # pas un appel par exercice (2 traductions parallèles au premier échec)
+    appmod._ASSIST_STATE.clear()
+
+
+def test_shared_function_definition_is_applied_to_following_questions(client):
+    text = "Exercice 1\nSoit f(x)=x^2-3x.\n1) Calculer f(2)\n2) Dériver f(x)\n"
+    seg = client.post("/api/segment", json={"text": text}).json()
+    items = seg["exercises"][0]["items"]
+    assert [i["text"] for i in items] == ["Calculer f(2)", "Dériver f(x)"]      # la définition n'est plus une « question »
+    res = client.post("/api/solve-batch", json={"items": [{"id": i["id"], "text": i["text"], "context": i.get("context", "")} for i in items]}).json()["results"]
+    assert [r["status"] for r in res] == ["ok", "ok"]
+    assert "-2" in res[0]["correction"]["steps"][-1]["result_latex"].replace(" ", "")
+    assert "2 x - 3" in res[1]["correction"]["steps"][-1]["result_latex"] or "2x-3" in res[1]["correction"]["steps"][-1]["result_latex"].replace(" ", "")
+
+
+def test_undefined_function_is_refused_not_guessed():
+    import pytest
+    from engine.router import quick_solve
+    from engine.pro_common import NotRecognized
+    with pytest.raises(NotRecognized):
+        quick_solve("Dériver f(x)")

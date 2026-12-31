@@ -300,7 +300,7 @@ SYSTEM_FORMALIZE = (
 )
 
 
-def formalize(statement: str, transport: Optional[Callable] = None) -> list:
+def formalize(statement: str, transport: Optional[Callable] = None, timeout: float = 60.0) -> list:
     """Énoncé rédigé -> liste de commandes {label, command}. L'assistant ne fait QUE traduire ; chaque commande est ensuite
     résolue (et donc vérifiée) par le moteur local."""
     key = settings_store.get_online_key()
@@ -311,7 +311,7 @@ def formalize(statement: str, transport: Optional[Callable] = None) -> list:
         raise InputError("Énoncé vide.")
     payload = {"model": MODEL, "max_tokens": 1500, "system": SYSTEM_FORMALIZE,
                "messages": [{"role": "user", "content": statement[:4000]}]}
-    data = (transport or default_transport)(payload, key)
+    data = transport(payload, key) if transport else default_transport(payload, key, timeout)
     text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
     obj = _extract_json(text)
     out = []

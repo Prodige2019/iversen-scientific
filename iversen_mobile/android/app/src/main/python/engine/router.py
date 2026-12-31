@@ -330,6 +330,8 @@ def _routes(text: str):
 
 
 def quick_solve(text: str) -> Tuple[str, Correction]:
+    if re.search(r"(?<![A-Za-z])[fgh]\s*\(\s*[^()=]*\)", text or "") and "=" not in text:
+        raise NotRecognized("La fonction n'est pas définie dans cette question : ajoutez sa définition (« Soit f(x) = … »).")
     first_err: Optional[Exception] = None
     chem = False
     solved_any_route = False

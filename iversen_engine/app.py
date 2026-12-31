@@ -9,6 +9,7 @@ Lancer :
 Puis ouvrir frontend/index.html dans un navigateur (il appelle localhost:8000).
 """
 import concurrent.futures
+import time
 import multiprocessing as mp
 import os
 import sys
@@ -1225,37 +1226,77 @@ def _run_commands(cmds: list):
     return steps, finals, solved
 
 
-def _assist_item(item: dict, res: dict) -> dict:
-    """Énoncé non reconnu localement : l'assistant le traduit en commandes, le moteur local les résout (vérifié).
-    La traduction est faite DEUX fois, indépendamment : si les deux donnent les mêmes résultats, la traduction est recoupée ;
-    sinon l'écart est signalé."""
+_ASSIST_STATE: dict = {}   # mémorise 60 s qu'une clé est refusée / le quota atteint / pas de réseau
+_DOWN_MARKERS = ("clé", "quota", "connexion", "non configuré", "refusée")
+
+
+def _assist_item(item: dict, res: dict, state: dict) -> dict:
+    """Exercice que le moteur local n'a pas résolu (non reconnu, erreur, trop long) : l'assistant prend le relais.
+    1) il TRADUIT l'énoncé en calculs que le moteur local résout (résultat vérifié, traduction faite deux fois en parallèle) ;
+    2) sinon il RÉSOUT lui-même (réponse « non vérifiée »). Si l'assistant est injoignable (clé refusée, quota, pas de
+    connexion), on le dit dans le message au lieu d'attendre des minutes sur chaque exercice."""
     statement = res.get("statement", "")
-    try:
-        cmds = online_mod.formalize(statement)
-    except Exception:  # noqa: BLE001
+    if state.get("down"):
+        res["message"] = f"{res.get('message', '')} — Assistant indisponible : {state['down']}".strip(" —")
         return res
-    steps, finals, solved = _run_commands(cmds)
-    if not solved:
-        return res
-    agree = None
+
+    def tr(variant: str):
+        return online_mod.formalize(statement + variant, timeout=30)
     try:
-        cmds2 = online_mod.formalize(statement + "\n\n(Traduis en reformulant autrement les calculs si possible.)")
-        _, finals2, solved2 = _run_commands(cmds2)
-        agree = solved2 > 0 and [f for f in finals if f] == [f for f in finals2 if f]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            f1 = ex.submit(tr, "")
+            f2 = ex.submit(tr, "\n\n(Reformule les calculs autrement si possible.)")
+            cmds = f1.result()
+            try:
+                cmds2 = f2.result()
+            except Exception:  # noqa: BLE001
+                cmds2 = None
+    except InputError as e:
+        msg = str(e)
+        if any(m in msg.lower() for m in _DOWN_MARKERS):
+            state["down"] = msg
+            state["until"] = time.time() + 60
+            res["message"] = f"{res.get('message', '')} — Assistant indisponible : {msg}".strip(" —")
+            return res
+        cmds, cmds2 = None, None
     except Exception:  # noqa: BLE001
-        agree = None
-    corr = {"exercise_title": "Énoncé rédigé : traduit par l'assistant, calculé par le moteur local",
-            "function_str": "", "subject_line": statement[:120], "score": None, "score_max": 20, "steps": steps, "figure": None}
-    if agree is True:
-        note = "Calculs vérifiés par le moteur local. La traduction de l'énoncé a été faite deux fois, indépendamment : les deux donnent les mêmes résultats."
-    elif agree is False:
-        note = "ATTENTION : deux traductions indépendantes de l'énoncé donnent des résultats différents. Ne vous fiez pas à ces résultats sans contrôler la mise en équation."
-        steps[-1]["is_complete"] = False
-    else:
-        note = "Calculs vérifiés par le moteur local ; la traduction de l'énoncé n'a pas pu être recoupée : contrôlez qu'elle correspond à votre énoncé."
-    steps[-1]["warning"] = note
-    return {"id": res["id"], "status": "ok", "solver_id": "assisted", "label": "Assistant + moteur local",
-            "statement": statement, "correction": corr}
+        cmds, cmds2 = None, None
+
+    if cmds:
+        steps, finals, solved = _run_commands(cmds)
+        if solved == len(cmds):
+            agree = None
+            if cmds2:
+                _, finals2, solved2 = _run_commands(cmds2)
+                agree = solved2 > 0 and [f for f in finals if f] == [f for f in finals2 if f]
+            if agree is True:
+                note = "Calculs vérifiés par le moteur local. La traduction de l'énoncé a été faite deux fois, indépendamment : mêmes résultats."
+            elif agree is False:
+                note = "ATTENTION : deux traductions indépendantes de l'énoncé donnent des résultats différents. Contrôlez la mise en équation."
+                steps[-1]["is_complete"] = False
+            else:
+                note = "Calculs vérifiés par le moteur local ; la traduction de l'énoncé n'a pas pu être recoupée : contrôlez qu'elle correspond à votre énoncé."
+            steps[-1]["warning"] = note
+            corr = {"exercise_title": "Énoncé traduit par l'assistant, calculé par le moteur local", "function_str": "",
+                    "subject_line": statement[:120], "score": None, "score_max": 20, "steps": steps, "figure": None}
+            return {"id": res["id"], "status": "ok", "solver_id": "assisted", "label": "Assistant + moteur local",
+                    "statement": statement, "correction": corr}
+    try:        # repli : l'assistant résout lui-même (non vérifié)
+        corr = online_mod.ask_online(statement, transport=lambda p, k: online_mod.default_transport(p, k, 45))
+        out = correction_to_dict(corr)
+        if out["steps"]:
+            out["steps"][-1]["warning"] = out["steps"][-1].get("warning") or "Réponse de l'assistant, NON vérifiée par le moteur : contrôlez-la."
+        return {"id": res["id"], "status": "ok", "solver_id": "assistant_ai", "label": "Assistant (non vérifiée)",
+                "statement": statement, "correction": out}
+    except InputError as e:
+        msg = str(e)
+        if any(m in msg.lower() for m in _DOWN_MARKERS):
+            state["down"] = msg
+            state["until"] = time.time() + 60
+        res["message"] = f"{res.get('message', '')} — Assistant : {msg}".strip(" —")
+    except Exception:  # noqa: BLE001
+        pass
+    return res
 
 
 @app.post("/api/solve-batch")
@@ -1273,7 +1314,15 @@ def solve_batch(req: BatchRequest):
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(_solve_one, items))
     if settings_store.get_online_key():
-        results = [_assist_item(it, r) if r["status"] == "unrecognized" else r for it, r in zip(items, results)]
+        state = _ASSIST_STATE
+        if state.get("down") and time.time() > state.get("until", 0):
+            state.clear()
+        todo = [k for k, r in enumerate(results) if r["status"] in ("unrecognized", "error", "timeout")]
+        if todo:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool2:
+                done = list(pool2.map(lambda k: _assist_item(items[k], results[k], state), todo))
+            for k, r in zip(todo, done):
+                results[k] = r
     summary = {k: sum(1 for r in results if r["status"] == k) for k in ("ok", "unrecognized", "error", "timeout")}
     return {"results": results, "summary": summary}
 

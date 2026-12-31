@@ -2422,18 +2422,24 @@ function showSeries(data){
   if(!st.items){ box.style.display='block'; box.innerHTML='<div class="empty">Aucun exercice détecté dans ce document. Essayez de coller le texte, ou recadrez mieux l\'image.</div>'; return; }
   let html=`<div class="series-head"><h3>Exercices détectés</h3><span class="series-stats">${st.exercises} exercice(s) · ${st.items} question(s) · <b>${st.recognized}</b> reconnue(s)${st.prose?' · '+st.prose+' énoncé(s) rédigé(s)':''}</span></div>`;
   warns.forEach(w=>{ html+=`<div class="series-warn">${escHtml(w)}</div>`; });
-  html+=`<div class="hint-line">Relisez chaque ligne (modifiable), décochez ce que vous ne voulez pas corriger, puis lancez la correction.</div>`;
-  seg.exercises.forEach(ex=>{ html+=`<div class="ex-block"><h4>${escHtml(ex.title)}</h4>`;
-    ex.items.forEach(it=>{ const det=it.detected; const checked=det||it.kind==='math';
+  const auto=getAutoRun();
+  html+=`<div class="hint-line" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">Tout le document est corrigé d'un seul geste. <label style="display:flex;gap:6px;align-items:center;"><input type="checkbox" id="autoRun" ${auto?'checked':''} onchange="setAutoRun(this.checked)"> Corriger automatiquement après l'import</label><button class="btn btn-ghost" type="button" onclick="toggleSeriesList()">Voir / modifier le découpage</button></div><div id="seriesListWrap">`;
+  seg.exercises.forEach(ex=>{ html+=`<div class="ex-block"><h4>${escHtml(ex.title)}</h4>${ex.statement?'<div class="hint-line">'+escHtml(ex.statement)+'</div>':''}`;
+    ex.items.forEach(it=>{ const det=it.detected; const checked=true;
       const chip=det?`<span class="chip ok">${escHtml(det.label)}</span>`:(it.kind==='math'?'<span class="chip warn">à préciser</span>':'<span class="chip warn">énoncé rédigé</span>');
       const expo=it.check_exponent?'<span class="chip warn" title="Un exposant a peut-être été perdu (x2 au lieu de x²) : vérifiez avant de corriger">exposant ?</span>':'';
       const unc=it.uncertain?'<span class="chip warn" title="Deux lectures de la photo ne concordent pas sur cette ligne : comparez avec votre feuille avant de corriger">lecture incertaine</span>':'';
       const ctx=it.context?`<span class="chip ctx" title="${escHtml(it.context)}">Consigne : ${escHtml(it.context)}</span>`:'';
       html+=`<div class="series-item" data-id="${it.id}"><input type="checkbox" ${checked?'checked':''} onchange="updateSeriesCount()" aria-label="Corriger cette question"><div class="si-main"><textarea class="si-text" rows="1" oninput="onSeriesEdit('${it.id}',this)">${escHtml(it.text)}</textarea><div class="si-meta" id="meta-${it.id}">${chip}${expo}${unc}${ctx}</div></div></div>`; });
     html+='</div>'; });
-  html+=`<div class="series-actions"><button class="btn btn-primary" id="runSeriesBtn" onclick="runSeries()">Corriger la sélection</button><button class="btn btn-ghost" onclick="seriesSelect(true)">Tout cocher</button><button class="btn btn-ghost" onclick="seriesSelect(false)">Tout décocher</button><button class="btn btn-ghost" id="cancelSeriesBtn" style="display:none" onclick="window.__seriesCancel=true">Annuler</button><span class="series-stats" id="seriesCount"></span></div><div class="progress" id="seriesProgress"><div></div></div>`;
+  html+='</div>';
+  html+=`<div class="series-actions"><button class="btn btn-primary" id="runSeriesBtn" onclick="runSeries()">Corriger (relancer)</button><button class="btn btn-ghost" onclick="seriesSelect(true)">Tout cocher</button><button class="btn btn-ghost" onclick="seriesSelect(false)">Tout décocher</button><button class="btn btn-ghost" id="cancelSeriesBtn" style="display:none" onclick="window.__seriesCancel=true">Annuler</button><span class="series-stats" id="seriesCount"></span></div><div class="progress" id="seriesProgress"><div></div></div>`;
   box.style.display='block'; box.innerHTML=html; box.querySelectorAll('.si-text').forEach(t=>autosize(t)); updateSeriesCount(); box.scrollIntoView({behavior:'smooth',block:'start'});
+  if(auto&&st.items){ const w=document.getElementById('seriesListWrap'); if(w) w.style.display='none'; setTimeout(()=>{ runSeries(); },50); }
 }
+function getAutoRun(){ try{ return localStorage.getItem('iversen_autorun')!=='0'; }catch(e){ return true; } }
+function setAutoRun(v){ try{ localStorage.setItem('iversen_autorun',v?'1':'0'); }catch(e){} }
+function toggleSeriesList(){ const w=document.getElementById('seriesListWrap'); if(!w) return; w.style.display=(w.style.display==='none')?'block':'none'; }
 function autosize(t){ t.style.height='auto'; t.style.height=Math.min(t.scrollHeight+2,160)+'px'; }
 function onSeriesEdit(id,el){ autosize(el); const m=document.getElementById('meta-'+id); if(m&&!m.dataset.edited){ m.dataset.edited='1'; m.insertAdjacentHTML('afterbegin','<span class="chip warn">modifié</span>'); } }
 function seriesSelect(on){ document.querySelectorAll('#seriesPanel .series-item input[type=checkbox]').forEach(c=>c.checked=on); updateSeriesCount(); }
@@ -2443,12 +2449,14 @@ async function runSeries(){
   const items=collectSeriesItems(); if(!items.length) return; window.__seriesCancel=false; window.__seriesResults={};
   const bar=document.getElementById('seriesProgress'), fill=bar.firstElementChild, runBtn=document.getElementById('runSeriesBtn'), cancelBtn=document.getElementById('cancelSeriesBtn');
   bar.style.display='block'; fill.style.width='0%'; runBtn.disabled=true; cancelBtn.style.display='inline-block';
-  const CH=4; let done=0;
-  for(let i=0;i<items.length&&!window.__seriesCancel;i+=CH){ const chunk=items.slice(i,i+CH);
-    try{ const r=await fetch(API+'/api/solve-batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:chunk.map(c=>({id:c.id,text:c.text,context:c.context}))})}); const d=await r.json();
-      if(!r.ok) chunk.forEach(c=>window.__seriesResults[c.id]={id:c.id,status:'error',message:d.detail||'Erreur du moteur',statement:c.text}); else d.results.forEach(res=>window.__seriesResults[res.id]=res);
-    }catch(e){ chunk.forEach(c=>window.__seriesResults[c.id]={id:c.id,status:'error',message:'Moteur local injoignable.',statement:c.text}); }
-    done+=chunk.length; fill.style.width=Math.round(100*done/items.length)+'%'; document.getElementById('seriesCount').textContent=`Correction ${done}/${items.length}…`; }
+  let done=0, next=0; const total=items.length, CONC=2;
+  const cnt=document.getElementById('seriesCount'); cnt.textContent=`Correction 0/${total}… (envoi au moteur)`; fill.style.width='3%';
+  async function worker(){ while(next<total&&!window.__seriesCancel){ const c=items[next++];
+    try{ const r=await fetch(API+'/api/solve-batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:[{id:c.id,text:c.text,context:c.context}]})}); let d={}; try{ d=await r.json(); }catch(e){}
+      if(!r.ok||!d.results) window.__seriesResults[c.id]={id:c.id,status:'error',message:(d&&d.detail)||'Erreur du moteur',statement:c.text}; else d.results.forEach(res=>window.__seriesResults[res.id]=res);
+    }catch(e){ window.__seriesResults[c.id]={id:c.id,status:'error',message:'Moteur local injoignable.',statement:c.text}; }
+    done++; fill.style.width=Math.max(3,Math.round(100*done/total))+'%'; cnt.textContent=`Correction ${done}/${total}…`; } }
+  await Promise.all(Array.from({length:Math.min(CONC,total)},worker));
   runBtn.disabled=false; cancelBtn.style.display='none'; bar.style.display='none'; updateSeriesCount(); window.__seriesItems=items; renderSeriesResults();
 }
 function finalLatex(c){ const last=c.steps[c.steps.length-1]; return last?last.result_latex:''; }

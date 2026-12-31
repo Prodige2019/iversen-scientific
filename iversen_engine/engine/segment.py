@@ -47,10 +47,29 @@ def looks_mathematical(text: str) -> bool:
     return bool(re.search(r"\d", t) and re.search(r"[+\-−×*/^²³()]", t) and len(re.findall(r"[A-Za-zÀ-ÿ]{4,}", t)) <= 2)
 
 
+_DEF = re.compile(r"(?:^|[;.]\s*)(?:soit|on\s+consid[eè]re|consid[eé]rons)?\s*([a-zA-Z])\s*\(\s*x\s*\)\s*=\s*([^;?]+?)\s*(?=[;]|\.\s|$)", re.I)
+
+
+def function_defs(context: str) -> Dict[str, str]:
+    """Définitions « f(x) = … » trouvées dans une consigne."""
+    return {m.group(1): m.group(2).rstrip(" .") for m in _DEF.finditer(context or "")}
+
+
 def compose(context: str, text: str) -> str:
-    """Énoncé complet d'une question = consigne héritée + question (sauf si la question a sa propre consigne)."""
+    """Énoncé complet d'une question = consigne héritée + question (sauf si la question a sa propre consigne).
+    Si la consigne définit des fonctions (« Soit f(x)=… »), elles sont substituées dans la question."""
     text = text.strip()
     context = (context or "").strip()
+    defs = function_defs(context)
+    if defs:
+        try:
+            from . import intake
+            out = intake.expand_context(text, defs)
+            if out != text:
+                return out
+        except Exception:  # noqa: BLE001
+            pass
+        context = _DEF.sub(" ", context).strip(" ;.:")
     if not context or has_directive(text):
         return text
     return f"{context.rstrip(' :')} : {text}"
@@ -122,6 +141,19 @@ def segment_lines(lines: List[str], ocr: bool = False) -> Dict:
             msg = str(e)
             item["hint"] = None if msg in ("NON_RECONNU", "CHIMIE") else msg
         cur["items"].append(item)
+    for e in exercises:                      # « Soit f(x)=… » : définition partagée par les questions suivantes
+        defs, kept = [], []
+        for k, it in enumerate(e["items"]):
+            txt = it["text"].strip().rstrip(".")
+            if function_defs(txt) and not has_directive(txt) and k < len(e["items"]) - 1 and re.match(r"^(?:soit|on\s+consid[eè]re|consid[eé]rons)?\s*[a-zA-Z]\s*\(\s*x\s*\)\s*=", txt, re.I):
+                defs.append(txt)
+                continue
+            if defs:
+                it["context"] = (it.get("context") + " ; " if it.get("context") else "") + " ; ".join(defs)
+            kept.append(it)
+        e["items"] = kept
+        if defs:
+            e["statement"] = " ; ".join(defs)
     exercises = [e for e in exercises if e["items"]]
     n_items = sum(len(e["items"]) for e in exercises)
     n_det = sum(1 for e in exercises for i in e["items"] if i["detected"])
